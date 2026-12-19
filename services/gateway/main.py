@@ -12,7 +12,7 @@ settings = Settings()
 app = FastAPI(title="Gateway Service")
 
 # Expose Prometheus /metrics endpoint for monitoring
-# Instrumentator().instrument(app).expose(app)
+Instrumentator().instrument(app).expose(app)
 
 @app.get("/health")
 async def health():

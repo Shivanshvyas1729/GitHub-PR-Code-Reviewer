@@ -85,6 +85,7 @@ async def analyze(request: AnalyzeRequest) -> dict[str, str]:
                     pr_id=request.pr_id,
                     file=f.get("file"),
                     line=f.get("line"),
+                    code_snippet=f.get("code_snippet"),
                     severity=f.get("severity"),
                     message=f.get("message"),
                     agent=f.get("agent"),

@@ -48,6 +48,7 @@ class Finding(Base):
     )
     file: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     line: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    code_snippet: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     severity: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     agent: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+httpx
+pyjwt[crypto]
+cryptography
+pydantic
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+prometheus-fastapi-instrumentator

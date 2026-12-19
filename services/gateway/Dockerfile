@@ -16,8 +16,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # Copy only requirements first to leverage Docker layer caching
 COPY services/gateway/requirements.txt .
 
-# Install dependencies into a local user directory path
-RUN pip install --no-cache-dir --user -r requirements.txt
+# Install dependencies globally inside the container so `uvicorn` is directly on $PATH
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY services/gateway/ .
 

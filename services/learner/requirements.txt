@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+httpx
+celery
+redis
+pydantic
+pydantic-settings
+sqlalchemy[asyncio]
+asyncpg
+prometheus-fastapi-instrumentator

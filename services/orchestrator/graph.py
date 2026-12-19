@@ -13,17 +13,17 @@ PROMPTS = {
     "static_analysis": (
         "You are a static analysis tool. Review this git diff for code complexity issues, "
         "unused variables, and poor naming. Return only a JSON array. "
-        "Each item must have keys: file, line, severity (info/warning/error), message."
+        "Each item must have keys: file, line, code_snippet, severity (info/warning/error), message."
     ),
     "security": (
         "You are a security scanner. Review this git diff for OWASP Top 10 vulnerabilities, "
         "hardcoded secrets, and SQL injection risks. Return only a JSON array. "
-        "Each item must have keys: file, line, severity, message."
+        "Each item must have keys: file, line, code_snippet, severity, message."
     ),
     "architecture": (
         "You are an architecture reviewer. Review this git diff for separation of concerns violations, "
         "missing error handling, and improper dependency usage. Return only a JSON array. "
-        "Each item must have keys: file, line, severity, message."
+        "Each item must have keys: file, line, code_snippet, severity, message."
     ),
 }
 
@@ -71,7 +71,7 @@ def _style_prompt(state: GraphState) -> str:
     return (
         f"You are a code style reviewer. Review this git diff for formatting, readability, and consistency issues. "
         f"Common patterns this team has had before:\n{patterns_str}\n"
-        f"Return only a JSON array. Each item must have keys: file, line, severity, message."
+        f"Return only a JSON array. Each item must have keys: file, line, code_snippet, severity, message."
     )
 def merge_node(state: GraphState) -> dict:
     """Deduplicates comments if multiple agents flagged the same issue."""
