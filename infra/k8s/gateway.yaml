@@ -1,0 +1,199 @@
+# ==============================================================================
+# Kubernetes Gateway Stack: Deployment & Services
+# ==============================================================================
+# Purpose:
+#   Defines the backend 'gateway' microservice workload and how it is exposed:
+#     1. Deployment   - Manages container lifecycle, scaling (2 replicas), and health.
+#     2. ClusterIP    - Internal service used by the AWS ALB Ingress (gateway-ingress).
+#     3. LoadBalancer - [TESTING ONLY / COMMENTED OUT] Direct external AWS Load Balancer.
+#
+# ------------------------------------------------------------------------------
+# Label Matching Architecture: How Deployments, Services & Pods Connect
+# ------------------------------------------------------------------------------
+# In Kubernetes, Deployments and Services do NOT connect to Pods by name.
+# Instead, they connect to Pods using LABELS (key-value tags like 'app: gateway').
+#
+# Think of 'app: gateway' as a sticky note stuck onto your Pods:
+#
+# 1. Sticking the label onto the Pods (template.metadata.labels):
+#    Inside your Deployment, the 'template' section is the blueprint for creating
+#    Pods. By putting 'app: gateway' under 'template.metadata.labels', every Pod
+#    created by this Deployment gets tagged with 'app: gateway'.
+#
+# 2. Finding the Pods (selector):
+#    - Deployment selector.matchLabels:
+#      Tells the Deployment controller: "Count how many Pods currently have the
+#      'app: gateway' tag. If there are fewer than 'replicas: 2', create more."
+#    - Service selector:
+#      Tells both 'gateway' and 'gateway-lb' Services: "Send incoming network
+#      traffic to any healthy Pod that has the 'app: gateway' tag."
+#
+# 3. Why exact label matching is critical:
+#    If those labels didn't match (for example, if the Pod had 'app: gateway'
+#    and the Service looked for 'app: web'), the Service wouldn't find any Pods
+#    to send traffic to, and your app would be unreachable.
+# ==============================================================================
+
+# AWS ALB (gateway-ingress) ──▶ ClusterIP Service (gateway:8000) ──▶ Deployment (gateway, 2 Replicas) ──▶ Pods (app: gateway, Container gateway on Port 8000)
+
+
+# ------------------------------------------------------------------------------
+# 1. Deployment: Gateway Application Lifecycle & Pod Blueprint
+# ------------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  # Unique name of this Deployment within the Kubernetes namespace
+  name: gateway
+
+spec:
+  # Runs 2 identical Pod replicas across worker nodes for high availability
+  replicas: 2
+
+  # Finding the Pods (Deployment selector):
+  # Tells the Deployment controller: "Count how many Pods currently have the
+  # 'app: gateway' tag. If there are fewer than replicas: 2, create more."
+  selector:
+    matchLabels:
+      app: gateway
+
+  # Pod Blueprint: Template used to spawn each gateway Pod
+  template:
+    metadata:
+      # Sticking the label onto the Pods (template.metadata.labels):
+      # Every Pod created by this blueprint gets tagged with 'app: gateway'.
+      labels:
+        app: gateway
+
+      # Prometheus Scraping Annotations:
+      # Instructs Prometheus agents to auto-discover and scrape application metrics
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+
+    spec:
+      containers:
+        - name: gateway
+          # Pulls container image from private AWS ECR in us-east-1 (substitute ${AWS_ACCOUNT_ID} via `envsubst`, updated automatically by CI)
+          image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gateway:latest
+
+          # Declares the port that the application inside listens on
+          ports:
+            - containerPort: 8000
+
+          # Injects configuration and sensitive credentials as environment variables
+          envFrom:
+            # Non-sensitive runtime configuration (URLs, host settings)
+            - configMapRef:
+                name: app-config
+            # Sensitive secrets (GitHub HMAC secret, tokens, database credentials)
+            - secretRef:
+                name: app-secrets
+
+          # Resource Management: Guarantees scheduler capacity and caps usage
+          resources:
+            # Guaranteed allocation reserved on the EC2 worker node
+            requests:
+              cpu: 200m        # 0.2 CPU core reserved
+              memory: 256Mi    # 256 MB RAM reserved
+            # Hard upper boundary enforced by the Linux kernel
+            limits:
+              cpu: 500m        # Throttles CPU via CFS quota if exceeded
+              memory: 512Mi    # Triggers OOMKilled (Exit 137) restart if exceeded
+
+          # Liveness Probe: Detects frozen/deadlocked processes
+          # Fails if app hangs; Kubernetes restarts the container to self-heal
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10   # Wait 10s after startup before first check
+            periodSeconds: 30         # Re-check every 30 seconds
+
+          # Readiness Probe: Checks if the pod is ready to serve live traffic
+          # Fails during boot or temporary overload; removes pod from service routing
+          # without restarting it until it returns HTTP 200 OK
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5    # Wait 5s after startup before first check
+            periodSeconds: 10         # Re-check every 10 seconds
+
+---
+# ------------------------------------------------------------------------------
+# 2. Internal Service (ClusterIP): Target for AWS ALB Ingress
+# ------------------------------------------------------------------------------
+# Purpose:
+#   Creates an internal-only virtual IP inside the Kubernetes cluster.
+#   This is the exact Service referenced by 'gateway-ingress' (ingress.yaml).
+#   The AWS Load Balancer Controller targets this service to discover and route
+#   traffic directly to the private VPC IPs of the gateway pods.
+# ------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+
+metadata:
+  # Internal service name (resolvable via CoreDNS at 'http://gateway:8000')
+  name: gateway
+
+spec:
+  # Finding the Pods (Service selector):
+  # Tells the Service: "Send incoming network traffic to any healthy Pod that
+  # has the 'app: gateway' tag."
+  selector:
+    app: gateway
+
+  # ----------------------------------------------------------------------------
+  # Port Mapping & Layer-4 Transport Mechanics
+  # ----------------------------------------------------------------------------
+  # Q1: Does 'targetPort' care about HTTP methods (GET vs POST)?
+  #     NO. Ports operate strictly at Layer 4 (TCP Transport Layer).
+  #     'targetPort' transports all TCP traffic regardless of whether the HTTP
+  #     verb is GET, POST, PUT, or DELETE. Once packets arrive inside the
+  #     container, the application layer (FastAPI / Uvicorn) inspects the HTTP
+  #     verb and URL path to route the request (@app.get vs @app.post).
+  #
+  # Q2: The End-to-End 3-Port Journey:
+  #     1. External Client/GitHub Webhook ──► Hits AWS ALB on Port 80
+  #     2. AWS ALB (gateway-ingress)      ──► Translates Port 80 ──► Service 'port: 8000'
+  #     3. Kubernetes Service (gateway)   ──► Forwards to Pod 'targetPort: 8000' (FastAPI)
+  # ----------------------------------------------------------------------------
+  ports:
+    - port: 8000         # Port exposed internally on the Service virtual IP
+      targetPort: 8000   # Destination port inside the container where Uvicorn listens
+
+  # Internal-only virtual IP accessible strictly within the cluster
+  type: ClusterIP
+
+---
+# ------------------------------------------------------------------------------
+# 3. [TESTING ONLY / COMMENTED OUT] External Service (LoadBalancer)
+# ------------------------------------------------------------------------------
+# VERIFIED AUDIT: THIS SERVICE IS STRICTLY FOR TESTING ONLY.
+#
+# Why this is commented out:
+#   1. Production uses 'gateway-ingress' (ingress.yaml), which provisions an
+#      AWS Application Load Balancer (ALB) via the AWS Load Balancer Controller.
+#   2. 'gateway-ingress' routes external traffic to the internal 'gateway'
+#      ClusterIP Service above (port 8000 -> targetPort 8000).
+#   3. If this 'gateway-lb' Service is active, AWS provisions a SECOND public
+#      Load Balancer (CLB/NLB), resulting in duplicate AWS billing charges
+#      (~$18-$25/month) pointing to the exact same 2 Pods.
+#   4. If you need quick standalone connectivity testing without the AWS ALB
+#      Controller or Ingress, you can temporarily uncomment the block below.
+# ------------------------------------------------------------------------------
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: gateway-lb
+# spec:
+#   selector:
+#     app: gateway
+#   ports:
+#     - port: 80
+#       targetPort: 8000
+#   type: LoadBalancer
+

@@ -1,0 +1,22 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-migrate 
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      # Substitute ${AWS_ACCOUNT_ID} via `envsubst` before `kubectl apply -f -`
+      - image: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/webhook:latest
+        name: migrate
+        workingDir: /db 
+        command: ["alembic", "-c", "/db/alembic.ini", "upgrade", "head"]
+
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: app-secrets 
+              key: DATABASE_URL

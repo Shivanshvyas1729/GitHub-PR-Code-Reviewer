@@ -1,0 +1,68 @@
+# ==============================================================================
+# Kubernetes Ingress Manifest for AWS EKS
+# ==============================================================================
+# Purpose:
+#   Instructs the AWS Load Balancer Controller to automatically provision an
+#   internet-facing Application Load Balancer (ALB) and route incoming HTTP
+#   traffic directly to the internal 'gateway' service pods.
+#
+# Traffic Flow:
+#   1. External client sends HTTP request on Port 80 to the public AWS ALB DNS URL.
+#   2. ALB continuously verifies backend pod health via the '/health' endpoint.
+#   3. ALB routes traffic directly to the private VPC IP of a healthy 'gateway'
+#      pod on Port 8000 (bypassing NodePort hops via AWS VPC CNI).
+# ==============================================================================
+
+# Public Internet (Port 80) ──▶ AWS ALB (gateway-ingress) ──▶ Internal Pod (gateway on Port 8000)
+# ------------------------------------------------------------------------------
+# 1. Resource Header
+# ------------------------------------------------------------------------------
+# Standard Kubernetes networking API version and Ingress resource type
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+
+metadata:
+  # Unique name for this Ingress resource within the Kubernetes namespace
+  name: gateway-ingress
+  
+  # ----------------------------------------------------------------------------
+  # 2. AWS ALB Annotations
+  # ----------------------------------------------------------------------------
+  # Vendor-specific configuration directives for the AWS Load Balancer Controller
+  annotations:
+    # Provisions a public ALB with a public DNS name accessible from the internet
+    # (use 'internal' to restrict access exclusively within the private VPC)
+    alb.ingress.kubernetes.io/scheme: internet-facing
+
+    # Routes traffic directly to Pod IPs instead of EC2 worker node ports ('instance').
+    # Leverages AWS VPC CNI for native pod VPC IP routing, reducing latency.
+    alb.ingress.kubernetes.io/target-type: ip
+
+    # Configures the ALB listener to accept standard unencrypted HTTP traffic on port 80
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+
+    # Target Group health check endpoint. ALB periodically polls '/health' on pods;
+    # only pods returning HTTP 200 OK will receive live incoming traffic.
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+
+# ------------------------------------------------------------------------------
+# 3. Ingress Specification & Routing Rules
+# ------------------------------------------------------------------------------
+spec:
+  # Designates the AWS Load Balancer Controller to reconcile and fulfill this Ingress
+  # (as opposed to NGINX, Traefik, or Istio ingress controllers)
+  ingressClassName: alb
+
+  rules:
+    - http:
+        paths:
+          # Catch-all prefix rule: Ftches every incoming URL path starting with '/'
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                # Target internal Kubernetes ClusterIP service name
+                name: gateway
+                port:
+                  # Port exposed by the gateway ClusterIP service
+                  number: 8000
