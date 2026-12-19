@@ -1,5 +1,17 @@
+# Environment & local secrets
 .env
-docs_personal/
+.env.*
+*.pem
+*.key
+
+# Terraform local state, variables & cache (terraform.tfstate holds plaintext passwords)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+
+# Python & workspace caches
 __pycache__/
+*.pyc
 .venv/
 CODE/
