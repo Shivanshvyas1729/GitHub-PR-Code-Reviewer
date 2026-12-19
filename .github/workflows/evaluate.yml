@@ -55,7 +55,22 @@ jobs:
           sed "s|IMAGE_PLACEHOLDER|$ECR_REGISTRY/evaluate:latest|g" infra/k8s/evaluate-job.yaml | kubectl apply -f -
 
       - name: Wait for job
-        run: kubectl wait --for=condition=complete --for=condition=failed job/evaluate --timeout=600s
+        run: |
+          for i in $(seq 1 120); do
+            SUCCEEDED=$(kubectl get job evaluate -o jsonpath='{.status.succeeded}')
+            FAILED=$(kubectl get job evaluate -o jsonpath='{.status.failed}')
+            if [ "${SUCCEEDED:-0}" -ge 1 ]; then
+              echo "Evaluation job completed successfully."
+              exit 0
+            fi
+            if [ "${FAILED:-0}" -ge 1 ]; then
+              echo "Evaluation job failed."
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for evaluation job."
+          exit 1
 
       - name: Print logs
         if: always()
