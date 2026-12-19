@@ -1,3 +1,4 @@
+import re
 import time
 from typing import Any
 import httpx
@@ -36,12 +37,65 @@ def _build_summary(findings: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _normalize_path(path: str | None) -> str:
+    """Strips git diff prefixes (a/, b/) and leading slashes from file paths."""
+    if not path:
+        return ""
+    cleaned = path.strip()
+    if cleaned.startswith(("a/", "b/")):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _parse_valid_diff_lines(diff: str) -> dict[str, set[int]]:
+    """Returns {file_path: {valid right-side line numbers}} from a unified git diff."""
+    valid_lines: dict[str, set[int]] = {}
+    current_file: str | None = None
+    new_line: int | None = None
+    hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_file = None
+            else:
+                current_file = _normalize_path(target)
+                valid_lines.setdefault(current_file, set())
+            new_line = None
+        elif line.startswith("@@ "):
+            m = hunk_re.match(line)
+            new_line = int(m.group(1)) if m else None
+        elif current_file is not None and new_line is not None:
+            if line.startswith("+") or line.startswith(" "):
+                valid_lines[current_file].add(new_line)
+                new_line += 1
+            # Deleted '-' lines and '\ No newline' do not advance the right-side line counter.
+
+    return valid_lines
+
+
+async def fetch_diff(repo_full_name: str, pr_number: int, token: str) -> str:
+    """Fetches the raw unified diff for the Pull Request using GitHub API v3 diff media type."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(
+            f"https://api.github.com/repos/{repo_full_name}/pulls/{pr_number}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github.v3.diff",
+            },
+        )
+        response.raise_for_status()
+        return response.text
+
+
 @app.post("/post-review",status_code=status.HTTP_200_OK)
 async def post_review(request:ReviewRequest):
     #case 1 no findings
     # if there is then get guthub installation token 
-    # build inline comment for specific diff lines
-    # prepare github pull req. reviwe payload 
+    # fetch PR diff to validate exact right-side line numbers
+    # build inline comment for valid diff lines only (invalid stay in summary)
+    # prepare github pull req. review payload 
     # post review to Github 
     #Update PR status to 'reviewed' in PostgreSQL
 
@@ -53,27 +107,41 @@ async def post_review(request:ReviewRequest):
 
     # 2. Get GitHub App Installation Token
     token = await get_installation_token(request.installation_id)
+
+    # 3. Fetch PR diff so we drop only invalid inline comments instead of losing all of them on 422
+    valid_diff_lines: dict[str, set[int]] | None = None
+    try:
+        diff = await fetch_diff(request.repo_full_name, request.pr_number, token)
+        valid_diff_lines = _parse_valid_diff_lines(diff)
+    except httpx.HTTPError as exc:
+        print(f"[WARN] Could not fetch diff for line validation: {exc}")
     
-    # 3. Build inline comments for specific diff lines
+    # 4. Build inline comments for specific valid diff lines
     inline_comments: list[dict[str, Any]] = []
-# take the line and all other things( severity, agent , message,) append them in list
     for f in request.findings:
+        file_path = _normalize_path(f.get("file"))
         try:
             line = int(f.get("line") or 0)
         except (ValueError,TypeError):
             line=0
 
-        if f.get("file") and line>0:
-            severity=str(f.get("severity", "info")).upper()
-            agent= f.get("agent","")
-            message = f.get("message","")
-            inline_comments.append({
-                "path": f.get("file"),
-                "line": line,
-                "side": "RIGHT",
-                "body": f"**[{severity}]** ({agent})\n{message}",
-            })
-    # 4. Prepare GitHub Pull Request Review Payload
+        if not file_path or line <= 0:
+            continue
+
+        if valid_diff_lines is not None and line not in valid_diff_lines.get(file_path, set()):
+            print(f"[WARN] Skipping out-of-diff inline comment for {file_path}:{line}")
+            continue
+
+        severity=str(f.get("severity", "info")).upper()
+        agent= f.get("agent","")
+        message = f.get("message","")
+        inline_comments.append({
+            "path": file_path,
+            "line": line,
+            "side": "RIGHT",
+            "body": f"**[{severity}]** ({agent})\n{message}",
+        })
+    # 5. Prepare GitHub Pull Request Review Payload
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github.v3+json",
@@ -82,7 +150,7 @@ async def post_review(request:ReviewRequest):
     summary = _build_summary(request.findings)
 
 
-    # 5. Post Review to GitHub (with 422 fallback resiliency)
+    # 6. Post Review to GitHub (with 422 fallback resiliency)
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.post(
             url,
@@ -92,10 +160,10 @@ async def post_review(request:ReviewRequest):
 
 
 
-        # Resiliency Fallback: If line numbers are outside the diff, GitHub returns 422.
-        # Fall back to posting the summary review without inline comments!
-        if response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY and inline_comments:
-            print("[WARN] Inline comments outside diff, falling back to summary review")
+        # Resiliency Fallback: If GitHub still returns 422, log the exact reason
+        # and fall back to posting the summary review without inline comments.
+        if response.status_code == 422 and inline_comments:
+            print(f"[WARN] GitHub returned 422 for inline comments ({response.text}), falling back to summary review")
             response = await client.post(
                 url,
                 json={"event": "COMMENT", "body": summary},
@@ -104,7 +172,7 @@ async def post_review(request:ReviewRequest):
         response.raise_for_status()
 
 
-    # 6. Update PR status to 'reviewed' in PostgreSQL
+    # 7. Update PR status to 'reviewed' in PostgreSQL
     async with AsyncSessionLocal() as session:
         await session.execute(
             update(PullRequest)

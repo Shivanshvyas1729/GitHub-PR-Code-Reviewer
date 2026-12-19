@@ -72,6 +72,7 @@ async def analyze(request: AnalyzeRequest) -> dict[str, str]:
     initial_state = {
         "diff": diff,
         "patterns": patterns,
+        "raw_findings": [],
         "findings": [],
     }
     final_state = await graph.ainvoke(initial_state)
