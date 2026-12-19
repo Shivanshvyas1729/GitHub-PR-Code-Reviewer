@@ -1,0 +1,66 @@
+# ==============================================================================
+# Weekly / On-Demand RAGAS Evaluation Pipeline
+# ==============================================================================
+# Builds scripts/Dockerfile, substitutes IMAGE_PLACEHOLDER inside
+# infra/k8s/evaluate-job.yaml, runs the Kubernetes Job on EKS, prints logs,
+# and fails CI if RAGAS faithfulness drops below 0.7.
+# ==============================================================================
+
+name: Evaluate
+
+on:
+  schedule:
+    - cron: "0 9 * * 1" # Runs every Monday at 09:00 UTC
+  workflow_dispatch:      # Allows manual trigger from the GitHub Actions UI
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4 
+    # When GitHub sees uses:, it means "download and run this ready-made plugin."
+
+    # actions/checkout@v4 is an official open-source plugin hosted by GitHub (github.com/actions/checkout). GitHub automatically downloads it onto the temporary Ubuntu VM before running the step.
+    # How it knows which repo and branch to clone: Whenever a workflow starts, GitHub automatically gives the VM built-in context about what triggered it (github.repository, the branch github.ref, and commit ID $GITHUB_SHA), plus a temporary automatic password token (GITHUB_TOKEN) limited by permissions: contents: read.
+    # So checkout@v4 simply runs git clone / git checkout for your repository at that exact commit onto the empty Ubuntu VM.
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push evaluate image
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+        run: |
+          docker build -t $ECR_REGISTRY/evaluate:latest -f scripts/Dockerfile .
+          docker push $ECR_REGISTRY/evaluate:latest
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region us-east-1
+
+      - name: Delete old job if exists
+        run: kubectl delete job evaluate --ignore-not-found
+
+      - name: Run evaluation job
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+        run: |
+          sed "s|IMAGE_PLACEHOLDER|$ECR_REGISTRY/evaluate:latest|g" infra/k8s/evaluate-job.yaml | kubectl apply -f -
+
+      - name: Wait for job
+        run: kubectl wait --for=condition=complete --for=condition=failed job/evaluate --timeout=600s
+
+      - name: Print logs
+        if: always()
+        run: kubectl logs job/evaluate
+
+      - name: Cleanup
+        if: always()
+        run: kubectl delete job evaluate --ignore-not-found

@@ -1,0 +1,113 @@
+# ==============================================================================
+# Reusable CI/CD Pipeline for Microservices
+# ==============================================================================
+# Called by gateway.yml, webhook.yml, orchestrator.yml, reviewer.yml, learner.yml.
+# Flow:
+#   1. Run tests on Pull Requests & pushes to `main`.
+#   2. On push to `main`: log into AWS via OIDC -> build Docker image -> push to ECR.
+#   3. Update the running Kubernetes Deployment(s) on AWS EKS.
+# ==============================================================================
+
+name: Service CI/CD
+ 
+on:
+  workflow_call:
+    inputs:
+      service:
+        required: true
+        type: string
+      extra_deployment:
+        description: "Optional companion worker deployment sharing this image (e.g. webhook-worker)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  id-token: write # Required for GitHub OIDC authentication with AWS IAM (no static keys!)
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # 1. Install Dependencies & Run Tests (Runs on PRs + Pushes)
+  # ----------------------------------------------------------------------------
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        working-directory: services/${{ inputs.service }}
+        run: pip install --no-cache-dir -r requirements.txt
+      - name: Run tests
+        working-directory: services/${{ inputs.service }}
+        run: |
+          if [ -d tests ]; then
+            pip install --no-cache-dir pytest
+            pytest
+          fi
+
+  # ----------------------------------------------------------------------------
+  # 2. Build Docker Image & Push to AWS ECR (Runs on push to `main` only)
+  # ----------------------------------------------------------------------------
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: test
+    # Run only on direct pushes (or merged PRs) to `main`, never on open PR branches
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Log GitHub Actions into AWS using short-lived OIDC tokens (no static AWS keys)
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      # Log Docker on this runner into our private AWS ECR registry
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          SERVICE: ${{ inputs.service }}
+        # Build 1 Docker image from repo root, tag it with both commit SHA & :latest, and push both to ECR
+        run: |
+          docker build -t $ECR_REGISTRY/$SERVICE:$GITHUB_SHA -f ./services/$SERVICE/Dockerfile .
+          docker tag $ECR_REGISTRY/$SERVICE:$GITHUB_SHA $ECR_REGISTRY/$SERVICE:latest
+          docker push $ECR_REGISTRY/$SERVICE:$GITHUB_SHA
+          docker push $ECR_REGISTRY/$SERVICE:latest
+
+  # ----------------------------------------------------------------------------
+  # 3. Roll Out New Image to AWS EKS (API Deployment + Optional Celery Worker)
+  # ----------------------------------------------------------------------------
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    # Check again that this run is a push to `main` (required even with `needs:` because skipped upstream jobs can otherwise run)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Fresh GitHub runner job: authenticate to AWS again via OIDC to get kubectl access
+      - uses: aws-actions/configure-aws-credentials@v4 # AWS EKS for your cluster's API Server HTTPS URL and TLS certificate.
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      # Point kubectl on this runner to our EKS cluster
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region us-east-1
+
+      # Swap the running container image on EKS for the API service (and its worker if provided)
+      - name: Deploy to EKS
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+          SERVICE: ${{ inputs.service }}
+          EXTRA_DEPLOYMENT: ${{ inputs.extra_deployment }}
+        run: |
+          kubectl set image deployment/$SERVICE $SERVICE=$ECR_REGISTRY/$SERVICE:$GITHUB_SHA
+          if [ -n "$EXTRA_DEPLOYMENT" ]; then
+            kubectl set image deployment/$EXTRA_DEPLOYMENT $EXTRA_DEPLOYMENT=$ECR_REGISTRY/$SERVICE:$GITHUB_SHA
+          fi

@@ -1,0 +1,22 @@
+name: Webhook CI/CD
+
+on:
+  push:
+    branches: [main]
+    # Also rebuild when `db/` changes because webhook/Dockerfile copies `db/` for migrations
+    paths: ["services/webhook/**", "db/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/webhook/**", "db/**"]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/service-ci.yml
+    with:
+      service: webhook
+      extra_deployment: webhook-worker # Rolls out the Celery worker sharing this image too
+    secrets: inherit
