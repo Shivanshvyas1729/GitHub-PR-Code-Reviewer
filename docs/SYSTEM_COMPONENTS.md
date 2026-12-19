@@ -516,12 +516,12 @@ Imagine you deleted Redis and instead made a `jobs` table in PostgreSQL (`status
 
 ---
 
-### 2.4 AWS S3 Object Storage (`ai-code-reviewer-reports`)
-* **Files:** [`infra/terraform/main.tf`](../infra/terraform/main.tf#L254-L260)
+### 2.4 AWS S3 Object Storage (`ai-code-reviewer-reports-<AWS_ACCOUNT_ID>`)
+* **Files:** [`infra/terraform/main.tf`](../infra/terraform/main.tf#L324-L331)
 * **In Plain English:** A cloud hard-drive bucket reserved for storing large reports and files (like future evaluation summaries or HTML artifacts) so you don't clog up your relational PostgreSQL database.
 * **Real-World Analogy:** An off-site warehouse for bulky boxes so your office filing cabinet stays fast and tidy.
 * **Current Code vs. Recommended Production Hardening:**
-  * *Current:* Terraform provisions the `ai-code-reviewer-reports` S3 bucket (`aws_s3_bucket.reports`), ready for report uploads.
+  * *Current:* Terraform provisions the `ai-code-reviewer-reports-${data.aws_caller_identity.current.account_id}` S3 bucket (`aws_s3_bucket.reports`), suffixed with the 12-digit AWS Account ID because S3 bucket names are globally unique across all AWS accounts (prevents `409 BucketAlreadyExists`).
   * *Production Hardening (Not Yet Added):* Add an explicit `aws_s3_bucket_public_access_block` resource, server-side encryption config, and lifecycle expiration rules in Terraform before storing sensitive production artifacts.
 
 ---
@@ -575,7 +575,7 @@ Imagine you deleted Redis and instead made a `jobs` table in PostgreSQL (`status
 * **Specs:** `ingressClassName: alb` | `scheme: internet-facing` | `target-type: ip` | Port `80` $\rightarrow$ `gateway:8000` | Health Check: `/health`.
 * **In Plain English:** This tells AWS to create one public-facing Application Load Balancer (ALB) on the internet and send all incoming traffic straight to your `gateway` pods.
 * **Why `target-type: ip`?** Instead of sending traffic to an EC2 node first and bouncing it across nodes (`instance` mode), AWS sends packets **directly to the Pod's own VPC IP address**, cutting out an extra network hop.
-* **Why ALB Alone (No NGINX Controller)?** We use the AWS Load Balancer Controller directly (`ingressClassName: alb`) rather than stacking an NGINX Ingress inside the cluster—saving RAM/CPU on our `t3.medium` nodes and simplifying debugging.
+* **Why ALB Alone (No NGINX Controller)?** We use the AWS Load Balancer Controller directly (`ingressClassName: alb`) rather than stacking an NGINX Ingress inside the cluster—saving RAM/CPU on our `t3.small` nodes and simplifying debugging.
 
 ---
 
@@ -591,7 +591,7 @@ Imagine you deleted Redis and instead made a `jobs` table in PostgreSQL (`status
 * **Specs:** Targets `Deployment/orchestrator` | Min: `2` | Max: `6` | Trigger: `70%` average CPU utilization.
 * **In Plain English:** Automatically adds more `orchestrator` pods (up to 6) when heavy PR traffic spikes CPU past 70% of requested capacity, then scales back down to 2 when things quiet down so you don't waste money.
 * **Pods vs. EC2 Machines (Important Distinction):**
-  * **One `t3.medium` EC2 node (`2 vCPU / 4 GB RAM`) holds many Pods** (~6–8 microservice Pods side-by-side at `200m CPU / 256Mi RAM` requests).
+  * **One `t3.small` EC2 node (`2 vCPU / 2 GiB RAM`, ~`1.37 GiB` allocatable) holds ~4–5 microservice Pods** (at `200m CPU / 256Mi RAM` requests, max 11 pods/node including DaemonSets).
   * `hpa.yaml` **only scales Pods**, not EC2 machines—the Kubernetes Scheduler places new Pods onto existing EC2 nodes if space is free. If all nodes fill up, extra Pods stay `Pending` unless an in-cluster Node Autoscaler (**Cluster Autoscaler** or **Karpenter**) is installed (see [Section 4.2](#42-aws-eks-cluster-v132--managed-node-group)).
 * **How Kubernetes Computes Desired Replicas:**
   $$\text{Desired Replicas} = \left\lceil \text{Current Replicas} \times \left( \frac{\text{Current CPU}}{\text{Target CPU (70\%)}} \right) \right\rceil$$
@@ -627,11 +627,11 @@ Imagine you deleted Redis and instead made a `jobs` table in PostgreSQL (`status
 
 ### 4.2 AWS EKS Cluster (v1.32) & Managed Node Group
 * **Files:** [`infra/terraform/main.tf`](../infra/terraform/main.tf#L45-L105)
-* **Specs:** Kubernetes `1.32` | Managed Node Group: `t3.medium` (min `1`, desired `2`, max `3`) | Access Entry for GitHub Actions CI/CD IAM role (`AmazonEKSClusterAdminPolicy`).
-* **In Plain English:** AWS runs the Kubernetes brain (control plane) for you, while 2 EC2 `t3.medium` servers (2 vCPUs, 4GB RAM each) run `kubelet` and register themselves with EKS as your worker nodes.
+* **Specs:** Kubernetes `1.32` | Managed Node Group: `t3.small` (min `2`, desired `3`, max `5` — AWS Free Plan eligible) | Access Entry for GitHub Actions CI/CD IAM role (`AmazonEKSClusterAdminPolicy`).
+* **In Plain English:** AWS runs the Kubernetes brain (control plane) for you, while 3 EC2 `t3.small` servers (2 vCPUs, 2 GiB RAM each, ~1.37 GiB allocatable) run `kubelet` and register themselves with EKS as your worker nodes. (RAM headroom is tight on 3 nodes; bump `desired_size = 4` or switch to `2x m7i-flex.large` if adding Prometheus/Grafana or heavy HPA scaling.)
 * **How `min_size` / `max_size` Works (Terraform Never Runs at Runtime):**
-  * Terraform creates an AWS Auto Scaling Group (ASG) with limits `1–3` (starting at `2`), then goes to sleep—**Kubernetes never talks to Terraform**.
-  * Setting `max_size = 3` alone does *not* auto-scale EC2 nodes by itself. To scale EC2 nodes automatically when HPA creates `Pending` Pods, you install **Cluster Autoscaler** (or **Karpenter**) inside EKS with IAM permissions so Kubernetes talks **directly to AWS Auto Scaling APIs** (the exact same pattern `aws_iam_policy.lbc` uses for ALBs).
+  * Terraform creates an AWS Auto Scaling Group (ASG) with limits `2–5` (starting at `3`), then goes to sleep—**Kubernetes never talks to Terraform**.
+  * Setting `max_size = 5` alone does *not* auto-scale EC2 nodes by itself. To scale EC2 nodes automatically when HPA creates `Pending` Pods, you install **Cluster Autoscaler** (or **Karpenter**) inside EKS with IAM permissions so Kubernetes talks **directly to AWS Auto Scaling APIs** (the exact same pattern `aws_iam_policy.lbc` uses for ALBs).
 * **Why Managed EKS?** Running Kubernetes manually on raw EC2 means managing `etcd`, TLS certificates, control-plane upgrades, and node bootstrapping yourself.
 
 ---
@@ -707,7 +707,7 @@ Imagine you deleted Redis and instead made a `jobs` table in PostgreSQL (`status
 | 18 | **Probes** | K8s Health | Delays traffic until boot; restarts hung pods | Users hit unready pods (`502`); deadlocked pods stay stuck. |
 | 19 | **Requests & Limits** | K8s Stability | Reserves node space & caps runaway memory | One memory leak crashes the entire EC2 node. |
 | 20 | **AWS VPC** | Cloud Net | `10.0.0.0/16` across 2 AZs (no NAT GW to save ~$70/mo) | AWS refuses EKS, RDS, and ALB creation without it. |
-| 21 | **AWS EKS (v1.32)** | Cloud Compute | Managed K8s control plane + 2x `t3.medium` nodes | Huge manual burden running K8s masters on raw EC2. |
+| 21 | **AWS EKS (v1.32)** | Cloud Compute | Managed K8s control plane + 3x `t3.small` nodes (Free Plan eligible) | Huge manual burden running K8s masters on raw EC2. |
 | 22 | **Security Groups** | Cloud Sec | Locks RDS (`5432`) & Redis (`6379`) inside VPC CIDR | Internet bots scan and attack exposed DB ports. |
 | 23 | **AWS ECR (x6)** | Registry | Private in-region Docker repos per service | Docker Hub pull rate limits (`ImagePullBackOff`). |
 | 24 | **LBC IAM Policy** | Cloud IAM | Lets EKS create/update AWS ALBs & target groups | Ingress fails with `AccessDenied` creating the ALB. |

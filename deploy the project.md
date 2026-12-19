@@ -132,11 +132,11 @@ reviewer (:8003, 2 replicas)         <- posts PR review comments (422 summary fa
 webhook ──(LPUSH "learning")──▶ learner-worker (1 replica) ──▶ learner (:8004, 2 replicas) ──▶ `patterns` upsert
 
 Supporting Infrastructure:
-- AWS EKS v1.32          : 2x t3.medium nodes (13 always-running app/worker Pods)
+- AWS EKS v1.32          : 3x t3.small nodes (Free Plan eligible; 13 always-running app/worker Pods)
 - AWS RDS PostgreSQL 15  : db.t3.micro, 20 GB SSD (`pull_requests`, `findings`, `patterns`)
 - AWS ElastiCache Redis  : cache.t3.micro (0.5 GB RAM)
 - AWS ECR (6 repos)      : gateway, webhook, orchestrator, reviewer, learner, evaluate
-- AWS S3                 : ai-code-reviewer-reports bucket
+- AWS S3                 : ai-code-reviewer-reports-<AWS_ACCOUNT_ID> bucket
 - Infisical              : central vault for all 8 runtime secrets (pushed to EKS `app-secrets`)
 - GitHub Actions (OIDC)  : reusable CI/CD (`service-ci.yml`) + weekly RAGAS eval (`evaluate.yml`)
 - Langfuse + Prometheus + Grafana : LLM tracing & HTTP metrics dashboards
@@ -383,7 +383,10 @@ terraform plan -var="cluster_name=ai-code-reviewer" -var="db_password=YourStrong
 ```
 * **Replace:** Swap `YourStrongPassword123!` with **your own private strong password** (avoid `@`, `/`, `:` so `DATABASE_URL` parses cleanly without URL encoding).
 * **Save:** Save that exact **`<YOUR_DB_PASSWORD>`** — needed for `DATABASE_URL` (Phase 12) and `terraform destroy` (Phase 20).
-* **Expected Output:** Lists planned VPC (2 AZs), EKS v1.32 cluster (`2x t3.medium` nodes), RDS PostgreSQL 15 (`db.t3.micro`), ElastiCache Redis 7.0 (`cache.t3.micro`), S3 bucket (`ai-code-reviewer-reports`), **6 ECR repos** (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`, `evaluate`), Security Groups, and LBC IAM policy. Ends with `Plan: <N> to add, 0 to change, 0 to destroy.`
+* **Expected Output:** Lists planned VPC (2 AZs), EKS v1.32 cluster (`3x t3.small` nodes, `min=2 / desired=3 / max=5`), RDS PostgreSQL 15 (`db.t3.micro`), ElastiCache Redis 7.0 (`cache.t3.micro`), S3 bucket (`ai-code-reviewer-reports-<AWS_ACCOUNT_ID>`), **6 ECR repos** (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`, `evaluate`), Security Groups, and LBC IAM policy. Ends with `Plan: <N> to add, 0 to change, 0 to destroy.`
+* **AWS Free Plan & S3 Naming Notes (Already Applied in [infra/terraform/main.tf](./infra/terraform/main.tf)):**
+  * **EKS nodes (`3x t3.small`):** New AWS Free Plan accounts reject `t3.medium` with `The specified instance type is not eligible for Free Tier`. Three `t3.small` nodes (2 vCPU / 2 GiB RAM each, ~1.37 GiB allocatable, max 11 pods/node) fit all 13 app pods + `coredns` + `aws-load-balancer-controller` at ~\$46/mo. RAM headroom is tight — if you later add Prometheus/Grafana or see `Pending`/`OOMKilled` pods, bump `desired_size = 4` (or switch to `2x m7i-flex.large`, which is also Free Tier eligible at 8 GiB RAM each).
+  * **S3 bucket (`ai-code-reviewer-reports-<AWS_ACCOUNT_ID>`):** S3 bucket names are globally unique across all AWS accounts. Appending `data.aws_caller_identity.current.account_id` prevents `409 BucketAlreadyExists`.
 
 ### 8.3 Create All AWS Resources (`terraform apply`) — Takes 15–25 Minutes
 ```powershell
@@ -456,11 +459,31 @@ git push -u origin main
 * **Expected Output (`git push`):** `To https://github.com/Shivanshvyas1729/GitHub-PR-Code-Reviewer.git ... main -> main`
 * **Expected Result in GitHub $\rightarrow$ Actions Tab (~3–5 mins):**
   * **All 5 workflows start automatically.**
-  * Job 1 `test`: **Green checkmark**
-  * Job 2 `build-and-push`: **Green checkmark** (all 5 images are now in AWS ECR with `:$GITHUB_SHA` and `:latest`!)
-  * Job 3 `deploy`: **Expected RED X on this first run** (`Error from server (NotFound): deployments.apps "..." not found`) because the Kubernetes Deployments haven't been applied to EKS yet. We fix that cleanly in Phase 13 and re-run `deploy` in Phase 14!
+  * **Job 1 — `test` (~1–2 mins):** Sets up Python 3.11, installs `requirements.txt` for that service, runs `pytest` if `tests/` exists $\rightarrow$ **Green checkmark**
+  * **Job 2 — `build-and-push` (~3–5 mins):** Authenticates via OIDC + ECR login, builds Docker image from repo root `.`, pushes `:$GITHUB_SHA` and `:latest` $\rightarrow$ **Green checkmark**
+  * **Job 3 — `deploy` (~1 min):** Updates kubeconfig and runs `kubectl set image` $\rightarrow$ **Expected RED X on this first run** (`Error from server (NotFound): deployments.apps "..." not found`) because the Kubernetes Deployments haven't been applied to EKS yet. We fix that cleanly in Phase 13 and re-run `deploy` in Phase 14!
 
-*(If any specific service didn't trigger because none of its files changed in this commit, open that workflow in GitHub Actions or update it in a commit later.)*
+### *(Optional)* Force-Trigger All 5 Pipelines (`deploy.txt`)
+Your 5 caller workflows do not have `workflow_dispatch:`, so they only run when matching paths change on `main`. If any service did **not** trigger above (or you want to force-run all 5 pipelines without changing real code), create/increment a dummy `deploy.txt` file in each service:
+
+```powershell
+"gateway","webhook","orchestrator","reviewer","learner" | ForEach-Object { Set-Content "services\$_\deploy.txt" "1" }
+git add services/
+git commit -m "deploy: trigger initial deployment for all services"
+git push origin main
+```
+* *(Change `"1"` to `"2"`, `"3"`, etc. each time you want a fresh trigger later.)*
+* *(CMD equivalent: `for %s in (gateway webhook orchestrator reviewer learner) do echo 1 > services\%s\deploy.txt`)*
+
+### *(Optional Checkpoint)* Confirm Phase 10 Worked Before Moving On
+Verify all 5 Docker images actually landed in AWS ECR (if any repo prints empty/error, that service's `build-and-push` broke — inspect its failed step in GitHub Actions before continuing):
+```powershell
+"gateway","webhook","orchestrator","reviewer","learner" | ForEach-Object {
+  Write-Host "--- $_ ---"
+  aws ecr list-images --repository-name $_ --query "imageIds[].imageTag" --output text
+}
+```
+* **Expected Output:** Each service prints **`latest`** and a 40-character commit SHA.
 
 ---
 
@@ -472,13 +495,15 @@ kubectl get nodes
 ```
 * **Expected Output:**
   * `Updated context arn:aws:eks:us-east-1:<AWS_ACCOUNT_ID>:cluster/ai-code-reviewer in C:\Users\<You>\.kube\config`
-  * Two `t3.medium` nodes with **`STATUS = Ready`** (`v1.32.x`):
+  * Three `t3.small` nodes with **`STATUS = Ready`** (`v1.32.x`):
     ```text
     NAME                          STATUS   ROLES    AGE   VERSION
     ip-10-0-1-xxx.ec2.internal    Ready    <none>   5m    v1.32.x
     ip-10-0-2-xxx.ec2.internal    Ready    <none>   5m    v1.32.x
+    ip-10-0-1-yyy.ec2.internal    Ready    <none>   5m    v1.32.x
     ```
 * If `NotReady`, wait 2–3 minutes and run `kubectl get nodes` again.
+* If you see `no server found` or `connection refused`, check `$env:AWS_PROFILE = "git_reviewer"` and run `aws sts get-caller-identity` before continuing.
 
 ---
 
@@ -489,29 +514,80 @@ This replaces editing `infra/k8s/secret.yaml` manually — **no Helm or Operator
 ### 16.1 Add All 8 Keys in Infisical Dashboard (`prod` environment)
 Open your `ai-code-reviewer` project in Infisical $\rightarrow$ **`prod`** environment $\rightarrow$ add these **exact 8 keys**:
 
-| Key Name (Exact) | Value to Enter |
-|---|---|
-| `GITHUB_WEBHOOK_SECRET` | `<GITHUB_WEBHOOK_SECRET>` from Phase 5 |
-| `GITHUB_APP_ID` | Numeric App ID from Phase 5 |
-| `GITHUB_APP_PRIVATE_KEY` | Full `.pem` file contents (`-----BEGIN RSA PRIVATE KEY-----` ... `-----END RSA PRIVATE KEY-----`) |
-| `OPENAI_API_KEY` | `sk-proj-...` from Phase 7 |
-| `LANGFUSE_PUBLIC_KEY` | `pk-lf-...` from Phase 6 |
-| `LANGFUSE_SECRET_KEY` | `sk-lf-...` from Phase 6 |
-| `DATABASE_URL` | `postgresql+asyncpg://dbadmin:<YOUR_DB_PASSWORD>@<rds_endpoint>/codereviewer` |
-| `REDIS_URL` | `redis://<redis_endpoint>/0` |
+| Key Name (Exact) | Value to Enter | Where It Comes From |
+|---|---|---|
+| `GITHUB_WEBHOOK_SECRET` | `<GITHUB_WEBHOOK_SECRET>` | Random secret you invented in Phase 5 |
+| `GITHUB_APP_ID` | Numeric App ID | GitHub App settings page (Phase 5) |
+| `GITHUB_APP_PRIVATE_KEY` | Full `.pem` file contents (`-----BEGIN RSA PRIVATE KEY-----` ... `-----END RSA PRIVATE KEY-----`) | Downloaded `.pem` key in Phase 5 |
+| `OPENAI_API_KEY` | `sk-proj-...` | OpenAI Platform API keys (Phase 7) |
+| `LANGFUSE_PUBLIC_KEY` | `pk-lf-...` | Langfuse project settings (Phase 6) |
+| `LANGFUSE_SECRET_KEY` | `sk-lf-...` | Langfuse project settings (Phase 6) |
+| `DATABASE_URL` | `postgresql+asyncpg://dbadmin:<YOUR_DB_PASSWORD>@<rds_endpoint>/codereviewer` | Built from your `terraform apply` `db_password` + `terraform output rds_endpoint` (Phase 8.3–8.4) |
+| `REDIS_URL` | `redis://<redis_endpoint>/0` | Built from `terraform output redis_endpoint` (Phase 8.4) |
 
-* **Replace carefully:**
-  * Keep **`postgresql+asyncpg://`** in `DATABASE_URL` (FastAPI uses `asyncpg`; [scripts/evaluate.py](./scripts/evaluate.py) converts it to `postgresql://` for `psycopg2` automatically).
-  * Keep `:5432` in `<rds_endpoint>` and `:6379` in `<redis_endpoint>` from Phase 8.4.
-  * Example formats:
-    * `DATABASE_URL`: `postgresql+asyncpg://dbadmin:MyPass123!@ai-code-reviewer-postgres.abc123.us-east-1.rds.amazonaws.com:5432/codereviewer`
-    * `REDIS_URL`: `redis://ai-code-reviewer-redis.abc123.0001.use1.cache.amazonaws.com:6379/0`
+#### Where `DATABASE_URL` and `REDIS_URL` Come From (Exact Steps)
 
-### 16.2 Log In to Infisical CLI & Push `app-secrets` Directly to EKS
+Both endpoints are generated by AWS **after** `terraform apply` finishes (Phase 8.3). Re-print them anytime from `infra/terraform`:
+
+```powershell
+cd infra/terraform
+terraform output rds_endpoint
+terraform output redis_endpoint
+cd ../..
+```
+* **Expected Output (example format):**
+  ```text
+  "ai-code-reviewer-postgres.abc123.us-east-1.rds.amazonaws.com:5432"
+  "ai-code-reviewer-redis.abc123.0001.use1.cache.amazonaws.com:6379"
+  ```
+* *(Backup — AWS Console:)*
+  * **RDS endpoint:** AWS Console $\rightarrow$ **RDS** $\rightarrow$ **Databases** $\rightarrow$ `ai-code-reviewer-postgres` $\rightarrow$ **Connectivity & security** $\rightarrow$ copy **Endpoint** + `:5432`.
+  * **Redis endpoint:** AWS Console $\rightarrow$ **ElastiCache** $\rightarrow$ **Redis caches** $\rightarrow$ `ai-code-reviewer-redis` $\rightarrow$ copy **Primary endpoint** + `:6379`.
+
+#### How to Build `DATABASE_URL`
+Look at the `terraform apply` command you ran in Phase 8.3:
+```powershell
+terraform apply -var="cluster_name=ai-code-reviewer" -var="db_password=YourStrongPassword123!" -var="environment=production"
+```
+Every part of `DATABASE_URL` maps directly to [infra/terraform/main.tf](./infra/terraform/main.tf#L229-L231) and your Terraform output:
+
+| Part | Value | Source |
+|---|---|---|
+| Driver prefix | `postgresql+asyncpg://` | Required by FastAPI async SQLAlchemy ([scripts/evaluate.py](./scripts/evaluate.py#L22) strips `+asyncpg` automatically for `psycopg2`) |
+| Username | `dbadmin` | Hardcoded in [infra/terraform/main.tf](./infra/terraform/main.tf#L230) |
+| Password | `YourStrongPassword123!` *(e.g.)* | The exact value you passed to `-var="db_password=..."` in `terraform apply` |
+| Host & port | `<rds_endpoint>` *(keeps `:5432`)* | `terraform output rds_endpoint` (Phase 8.4) |
+| Database name | `/codereviewer` | Hardcoded in [infra/terraform/main.tf](./infra/terraform/main.tf#L229) |
+
+* **Example `DATABASE_URL` (using the `terraform apply` example password above):**
+  ```text
+  postgresql+asyncpg://dbadmin:YourStrongPassword123!@ai-code-reviewer-postgres.abc123.us-east-1.rds.amazonaws.com:5432/codereviewer
+  ```
+  > Avoid `@`, `/`, or `:` inside `db_password`, or URL-encode them (e.g. `@` $\rightarrow$ `%40`) so the connection string parses properly.
+
+#### How to Build `REDIS_URL`
+This Terraform setup creates an internal VPC-only ElastiCache Redis 7.0 cluster with **no password/AUTH token**, so you only need the prefix, endpoint (with `:6379`), and database index `/0`:
+
+| Part | Value | Source |
+|---|---|---|
+| Prefix | `redis://` | Standard unencrypted in-VPC Redis protocol |
+| Host & port | `<redis_endpoint>` *(keeps `:6379`)* | `terraform output redis_endpoint` (Phase 8.4) |
+| DB index | `/0` | Default Redis database index used by Celery queues (`webhook`, `learning`) |
+
+* **Example `REDIS_URL`:**
+  ```text
+  redis://ai-code-reviewer-redis.abc123.0001.use1.cache.amazonaws.com:6379/0
+  ```
+
+### 16.2 Option A (Recommended) — Infisical CLI $\rightarrow$ Push `app-secrets` to EKS
 ```powershell
 infisical login
 infisical init
-infisical export --env=prod --format=dotenv > .env
+
+# Write UTF-8 without BOM (avoids Windows PowerShell 5.1 `>` UTF-16 encoding issues)
+$envContent = (infisical export --env=prod --format=dotenv) -join "`n"
+[System.IO.File]::WriteAllText("$PWD\.env", $envContent, (New-Object System.Text.UTF8Encoding($false)))
+
 kubectl create secret generic app-secrets --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
 kubectl get secret app-secrets
 ```
@@ -524,9 +600,48 @@ kubectl get secret app-secrets
     app-secrets   Opaque   8      5s
     ```
 * **Optional cleanup:** `.env` is already gitignored, or delete it anytime with `Remove-Item .env` (EKS keeps its own copy in `etcd`).
-* **Whenever you rotate a secret later:** Update it in Infisical $\rightarrow$ re-run `infisical export` + `kubectl create secret ... | kubectl apply -f -` $\rightarrow$ run `kubectl rollout restart deployment`.
+* **Whenever you rotate a secret later:** Update it in Infisical $\rightarrow$ re-run the export + `kubectl create secret ... | kubectl apply -f -` commands above $\rightarrow$ run `kubectl rollout restart deployment`.
 
-> *(Optional Advanced Upgrade — In-Cluster Auto-Sync: If you ever want EKS to pull secret rotations automatically every 60s without running CLI commands, see [infra/k8s/infisical-secret.yaml](./infra/k8s/infisical-secret.yaml) for the Infisical Kubernetes Operator CRD manifest.)*
+### 16.3 Option B (Quick Verification Only) — Skip Infisical & Push Manually via `kubectl`
+Use this if you want to verify your EKS deployment right away without setting up Infisical yet. **Do NOT edit `infra/k8s/secret.yaml`** (it is tracked in Git) — create `app-secrets` directly from PowerShell using `--from-literal` + `--from-file` for the multi-line `.pem` key:
+
+```powershell
+kubectl create secret generic app-secrets `
+  --from-literal=GITHUB_WEBHOOK_SECRET="<GITHUB_WEBHOOK_SECRET>" `
+  --from-literal=GITHUB_APP_ID="<GITHUB_APP_ID>" `
+  --from-file=GITHUB_APP_PRIVATE_KEY="C:\path\to\your-github-app.pem" `
+  --from-literal=OPENAI_API_KEY="sk-proj-<YOUR_OPENAI_KEY>" `
+  --from-literal=LANGFUSE_PUBLIC_KEY="pk-lf-<YOUR_LANGFUSE_PUBLIC_KEY>" `
+  --from-literal=LANGFUSE_SECRET_KEY="sk-lf-<YOUR_LANGFUSE_SECRET_KEY>" `
+  --from-literal=DATABASE_URL="postgresql+asyncpg://dbadmin:YourStrongPassword123!@<rds_endpoint>/codereviewer" `
+  --from-literal=REDIS_URL="redis://<redis_endpoint>/0" `
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl get secret app-secrets
+```
+* **Alternative (file-based, still Git-safe):** Put the 8 `KEY=VALUE` pairs in `.env.local` (already gitignored by `.env.*` in [.gitignore](./.gitignore#L3)), run:
+  ```powershell
+  kubectl create secret generic app-secrets --from-env-file=.env.local --dry-run=client -o yaml | kubectl apply -f -
+  Remove-Item .env.local
+  ```
+* **Verify all 8 key names exist (without printing secret values):**
+  ```powershell
+  (kubectl get secret app-secrets -o json | ConvertFrom-Json).data.PSObject.Properties.Name | Sort-Object
+  ```
+* **Expected Output:**
+  ```text
+  DATABASE_URL
+  GITHUB_APP_ID
+  GITHUB_APP_PRIVATE_KEY
+  GITHUB_WEBHOOK_SECRET
+  LANGFUSE_PUBLIC_KEY
+  LANGFUSE_SECRET_KEY
+  OPENAI_API_KEY
+  REDIS_URL
+  ```
+* **Tradeoff:** Fast for one-off verification, but no central secret vault, audit history, or rotation workflow. Switch to **Option A** (or the Helm Operator below) once verified — re-running Option A with `| kubectl apply -f -` safely overwrites `app-secrets` in place.
+
+> *(Optional Advanced Upgrade — In-Cluster Auto-Sync via Helm Operator: If you ever want EKS to pull secret rotations automatically every 60s without running CLI commands, see [infra/k8s/infisical-secret.yaml](./infra/k8s/infisical-secret.yaml) for the Infisical Kubernetes Operator CRD manifest.)*
 
 ---
 
@@ -612,6 +727,20 @@ kubectl get ingress gateway-ingress
   ```
 * **Save:** Copy the `ADDRESS` value $\rightarrow$ **`<ALB_ADDRESS>`**.
 
+### *(Optional Checkpoint)* Confirm Phase 13 Worked Before Moving On
+Run these checks before Phase 14 — if anything fails here, fix it now so you know the break is in Kubernetes/Secrets (not CI/CD):
+```powershell
+# 1. Secret has all 8 keys
+kubectl get secret app-secrets
+
+# 2. All 5 internal ClusterIP Services exist
+kubectl get svc
+
+# 3. Public ALB health endpoint returns { "status": "ok" }
+Invoke-RestMethod -Uri "http://<ALB_ADDRESS>/health"
+```
+* **Expected Output:** `DATA = 8`, all 5 services (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`) listed, and `status : ok`. *(If `Invoke-RestMethod` times out, wait 2 minutes for ALB target health checks to turn healthy, or inspect `kubectl describe ingress gateway-ingress`.)*
+
 ---
 
 ## 18. Phase 14 — Re-run CI/CD `deploy` Jobs
@@ -622,7 +751,29 @@ Now that all 7 Kubernetes Deployments exist inside EKS:
 3. Click **`Re-run failed jobs`** on each one.
 * **Expected Result:** All 5 workflows show **green checkmarks on all 3 jobs** (`test`, `build-and-push`, `deploy`), rolling every Deployment (plus `webhook-worker` & `learner-worker` via `extra_deployment`) to the exact `:$GITHUB_SHA` image tag!
 
-*(Going forward, editing any service automatically triggers only that service's workflow on push to `main` — and editing `db/**` triggers `webhook.yml` to update `webhook` + `webhook-worker`.)*
+### *(Optional)* Alternative: Trigger All 5 Pipelines via `deploy.txt`
+If `Re-run failed jobs` isn't available (or you want fresh builds from a new commit), increment `deploy.txt` in all 5 service folders:
+```powershell
+"gateway","webhook","orchestrator","reviewer","learner" | ForEach-Object { Set-Content "services\$_\deploy.txt" "2" }
+git add services/
+git commit -m "deploy: trigger all 5 pipelines after k8s setup"
+git push origin main
+```
+
+### *(Optional Checkpoint)* Confirm Phase 14 Rolled Out Exact Commit SHAs
+```powershell
+kubectl get deployments -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image
+```
+* **Expected Output:** All 7 Deployments (`gateway`, `webhook`, `webhook-worker`, `orchestrator`, `reviewer`, `learner`, `learner-worker`) end with a **40-character commit SHA** (not `:latest`). If any Deployment still shows `:latest`, that service's `deploy` job didn't succeed.
+
+### Redeploying a Single Service Later
+When you edit only one service, only that service's workflow runs automatically. For example, editing `services/orchestrator/graph.py`:
+```powershell
+git add services/orchestrator/graph.py
+git commit -m "fix: improve security agent prompt"
+git push origin main
+```
+* Only **Orchestrator CI/CD** runs; the other 4 services are untouched. Editing `db/**` triggers **Webhook CI/CD** (updating both `webhook` and `webhook-worker`).
 
 ---
 
@@ -774,7 +925,9 @@ kubectl exec deployment/webhook -- python -c "import asyncio, os; from sqlalchem
 
 | Symptom | Command to Diagnose | Common Cause & Fix |
 |---|---|---|
-| **Pod stuck `Pending`** | `kubectl describe pod <POD_NAME>` | `Insufficient cpu/memory` (increase `desired_size = 3` in `main.tf` and apply) or `ImagePullBackOff` (confirm image exists in ECR / re-run `build-and-push`). |
+| **Pod stuck `Pending`** | `kubectl describe pod <POD_NAME>` | `Insufficient cpu/memory` (increase `desired_size = 4` in `main.tf` — or switch to `2x m7i-flex.large` — and apply) or `ImagePullBackOff` (confirm image exists in ECR / re-run `build-and-push`). |
+| **`BucketAlreadyExists` (409) on S3** | Check `aws_s3_bucket.reports` in `infra/terraform/main.tf` | S3 names are globally unique — keep the `-${data.aws_caller_identity.current.account_id}` suffix and re-run `terraform apply`. |
+| **`not eligible for Free Tier` on EKS node group** | `aws ec2 describe-instance-types --region us-east-1 --filters "Name=free-tier-eligible,Values=true"` | AWS Free Plan blocks `t3.medium`; use `3x t3.small` (already set in `main.tf`) or `2x m7i-flex.large` / `2x c7i-flex.large`. If the old node group is stuck in `CREATE_FAILED`, re-run with `-replace='module.eks.module.eks_managed_node_group["default"].aws_eks_node_group.this[0]'`. |
 | **Pod stuck `CrashLoopBackOff`** | `kubectl logs <POD_NAME> --previous` | Bad `DATABASE_URL` (must start with `postgresql+asyncpg://`), missing key in `app-secrets` (`kubectl get secret app-secrets` should show `DATA = 8`), or wrong `REDIS_URL`. |
 | **Webhook returns `401` / `404`** | GitHub App $\rightarrow$ **Advanced $\rightarrow$ Recent Deliveries** | `404`: URL must end with `/webhook/github`. `401`: `GITHUB_WEBHOOK_SECRET` in Infisical doesn't match GitHub App settings (re-push secret + `kubectl rollout restart deployment gateway`). |
 | **No PR comments appear** | `kubectl logs -l app=orchestrator -f` & `reviewer` | Invalid/empty OpenAI credits, missing `Pull requests: Read & write` App permission, or broken `.pem` header/footer lines in `GITHUB_APP_PRIVATE_KEY`. |
@@ -792,12 +945,12 @@ kubectl exec deployment/webhook -- python -c "import asyncio, os; from sqlalchem
 | Resource | Specification | Approx. Monthly Cost |
 |---|---|---|
 | EKS Control Plane | Managed (`v1.32`) | ~\$72 |
-| EKS Worker Nodes | `2x t3.medium` | ~\$60 |
+| EKS Worker Nodes | `3x t3.small` (Free Plan eligible) | ~\$46 |
 | RDS PostgreSQL 15 | `db.t3.micro`, 20 GB | ~\$15 |
 | ElastiCache Redis 7.0 | `cache.t3.micro` | ~\$12 |
 | Load Balancers (ALB + optional Grafana NLB) | `internet-facing` | ~\$18+ |
 | ECR (6 repos) + S3 bucket | Light usage | ~\$2 |
-| **Total AWS** | | **~\$179+/month** |
+| **Total AWS** | | **~\$165+/month** |
 
 **Usage-based:** OpenAI `gpt-4o-mini` (very low per 100 PRs) + Langfuse (free up to 50k events/month).  
 *(To pause charges when done, always follow Phase 20 below so zero ALBs/EBS volumes are left behind.)*
@@ -813,8 +966,9 @@ $env:AWS_PROFILE = "git_reviewer"
 # Refresh kubectl connection
 aws eks update-kubeconfig --name ai-code-reviewer --region us-east-1
 
-# Push updated secrets from Infisical -> EKS
-infisical export --env=prod --format=dotenv > .env
+# Push updated secrets from Infisical -> EKS (UTF-8 without BOM for PowerShell 5.1)
+$envContent = (infisical export --env=prod --format=dotenv) -join "`n"
+[System.IO.File]::WriteAllText("$PWD\.env", $envContent, (New-Object System.Text.UTF8Encoding($false)))
 kubectl create secret generic app-secrets --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
 kubectl rollout restart deployment
 

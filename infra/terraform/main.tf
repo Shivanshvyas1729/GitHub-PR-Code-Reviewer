@@ -125,16 +125,18 @@ module "eks" {
   }
 
   # Creates the EC2 Auto Scaling Group (worker servers where Kubernetes Pods run).
-  # Each t3.medium (2 vCPU / 4 GB RAM) holds ~6-8 microservice Pods.
+  # Free Plan-compatible sizing: each t3.small (2 vCPU / 2 GiB RAM, max 11 pods/node)
+  # holds ~4-5 microservice Pods (~1.37 GiB allocatable RAM after EKS system overhead).
+  # 3 nodes fit all 13 app Pods + CoreDNS + ALB controller; bump desired_size/max_size if adding Prometheus/Grafana.
   # Note: min_size/max_size sets the AWS ASG bounds; for automatic node scaling when HPA
   # creates Pending Pods, install Cluster Autoscaler or Karpenter inside EKS (Terraform doesn't run at runtime).
   eks_managed_node_groups = {
     default = {
-      instance_types = ["t3.medium"]
+      instance_types = ["t3.small"]
 
-      min_size     = 1
-      max_size     = 3
-      desired_size = 2
+      min_size     = 2
+      max_size     = 5
+      desired_size = 3
     }
   }
 
@@ -320,8 +322,9 @@ resource "aws_iam_role_policy_attachment" "lbc" {
 # 6. AWS S3 Bucket & Private ECR Docker Repositories
 # ------------------------------------------------------------------------------
 # Object storage bucket reserved for large evaluation reports and logs (kept outside PostgreSQL)
+# Suffix with AWS Account ID because S3 bucket names are globally unique across all AWS accounts.
 resource "aws_s3_bucket" "reports" {
-  bucket = "ai-code-reviewer-reports"
+  bucket = "ai-code-reviewer-reports-${data.aws_caller_identity.current.account_id}"
 
   tags = {
     Environment = var.environment

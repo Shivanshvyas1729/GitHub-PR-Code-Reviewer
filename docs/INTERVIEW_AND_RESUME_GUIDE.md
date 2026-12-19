@@ -35,7 +35,7 @@ This guide is split into two parts:
 * Secured public ingress with cryptographic **HMAC-SHA256** signature validation using constant-time comparison (`hmac.compare_digest`) and **GitHub App** RS256 JWT authentication.
 
 #### Profile B: Cloud, DevOps & SRE Focus
-* Automated AWS infrastructure provisioning with **Terraform (`~> 5.0`)**, deploying a 2-AZ **VPC**, **EKS v1.32** cluster (`t3.medium` node group), **RDS PostgreSQL 15**, **ElastiCache Redis 7.0**, **S3**, and 6 **ECR** repositories.
+* Automated AWS infrastructure provisioning with **Terraform (`~> 5.0`)**, deploying a 2-AZ **VPC**, **EKS v1.32** cluster (`3x t3.small` Free Plan-eligible node group), **RDS PostgreSQL 15**, **ElastiCache Redis 7.0**, account-scoped **S3**, and 6 **ECR** repositories.
 * Cut staging AWS networking overhead by ~\$70/month (`enable_nat_gateway = false`) and prevented duplicate load balancer billing by consolidating public traffic onto a single **AWS ALB Ingress** (`target-type: ip`) instead of per-service `LoadBalancer` resources.
 * Deployed declarative Kubernetes manifests with **ConfigMaps/Secrets**, **ClusterIP** service discovery, **Liveness/Readiness probes** (HTTP `/health` and `celery inspect ping`), and a standalone **`db-migrate` Job** to avoid multi-replica migration lock contention.
 * Configured **Horizontal Pod Autoscaling (HPA)** for the AI `orchestrator` (2–6 pods at 70% CPU utilization) and exposed **Prometheus** `/metrics` endpoints across all FastAPI services.
@@ -165,7 +165,7 @@ Explain it like telling a short story in 5 steps:
 
 #### 5. Why use AWS ALB alone instead of stacking ALB + NGINX Ingress?
 > *"On AWS EKS, the **AWS Load Balancer Controller** ([`ingress.yaml`](../infra/k8s/ingress.yaml)) provisions a managed Layer-7 ALB with `target-type: ip` that routes straight from the AWS ALB to our `gateway` Pod VPC IPs.*
-> *Adding an NGINX Ingress controller inside EKS would create two extra hops (`ALB -> NGINX Pod -> Gateway Pod`), burn scarce CPU/RAM on our 2 `t3.medium` nodes (4 GB RAM each), and obscure direct ALB target-group health checks—all when we don't need custom NGINX Lua rewrites or multi-cloud portability."*
+> *Adding an NGINX Ingress controller inside EKS would create two extra hops (`ALB -> NGINX Pod -> Gateway Pod`), burn scarce CPU/RAM on our 3 `t3.small` nodes (2 GiB RAM each), and obscure direct ALB target-group health checks—all when we don't need custom NGINX Lua rewrites or multi-cloud portability."*
 
 ---
 
@@ -209,7 +209,7 @@ Explain it like telling a short story in 5 steps:
 #### Q8: "How did you keep AWS costs down in Terraform?"
 > *"We built a real production-shaped AWS stack while keeping staging costs intentionally lean through four deliberate trade-offs:*
 > *1. **Skipped NAT Gateways (`enable_nat_gateway = false`):** AWS charges ~\$35/month per NAT Gateway (~\$70/month across 2 AZs) plus per-GB fees. By placing EKS nodes in public subnets with tight Security Groups (`map_public_ip_on_launch = true`), Pods still reach OpenAI/GitHub via the free Internet Gateway while saving ~\$70/month.*
-> *2. **Right-sized compute & data tiers:** Used burstable `2x t3.medium` EKS nodes, single-AZ `db.t3.micro` RDS (`multi_az = false`, `skip_final_snapshot = true`), and single-node `cache.t3.micro` Redis.*
+> *2. **Right-sized compute & data tiers:** Used Free Plan-eligible `3x t3.small` EKS nodes (~$46/mo), single-AZ `db.t3.micro` RDS (`multi_az = false`, `skip_final_snapshot = true`), and single-node `cache.t3.micro` Redis.*
 > *3. **Prevented 'Two Bills' in Load Balancing:** Commented out the testing `gateway-lb` (`type: LoadBalancer`) Service in [`gateway.yaml`](../infra/k8s/gateway.yaml) so we only pay for **one** AWS ALB from `ingress.yaml`.*
 > *4. **Clean teardown (`force_delete = true`):** Added `force_delete = true` on all 6 ECR repos so `terraform destroy` wipes everything cleanly to a \$0 bill when done testing."*
 
@@ -224,7 +224,7 @@ Explain it like telling a short story in 5 steps:
 > *"At 100x traffic, bottlenecks happen in a predictable order:*
 > *1. **First — OpenAI Rate Limits & Token Bill:** Calling 4 agents on every push would hit OpenAI TPM/RPM `429` limits first. Fix: pre-filter diffs (skip lockfiles/binaries/trivial formatting PRs), add exponential-backoff Celery retries + DLQ, and use prompt caching.*
 > *2. **Second — Worker Throughput & Redis Safety:** 2 `webhook-worker` Pods wouldn't drain spikes fast enough. Fix: scale workers horizontally (via KEDA on Redis `LLEN webhook` queue depth), enable `task_acks_late = True` + `worker_prefetch_multiplier = 1`, set `maxmemory-policy: noeviction`, and upgrade single-node `cache.t3.micro` to a clustered ElastiCache setup.*
-> *3. **Third — Single-AZ RDS & Node Capacity:** `db.t3.micro` connections and 2 `t3.medium` nodes would saturate. Fix: add `UNIQUE(repo, pr_number, head_sha)` + connection pooling tuning, upgrade RDS to Multi-AZ (`db.t3.small`+), move EKS nodes to private subnets + NAT Gateways, and install **Karpenter** or **Cluster Autoscaler** (using Spot instances for workers to save ~70% compute cost)."*
+> *3. **Third — Single-AZ RDS & Node Capacity:** `db.t3.micro` connections and 3 `t3.small` nodes would saturate. Fix: add `UNIQUE(repo, pr_number, head_sha)` + connection pooling tuning, upgrade RDS to Multi-AZ (`db.t3.small`+), move EKS nodes to private subnets + NAT Gateways, and install **Karpenter** or **Cluster Autoscaler** (using Spot instances for workers to save ~70% compute cost)."*
 
 #### Q11: "Does Redis store the actual GitHub code changes (the git diff)?"
 > *"No—Redis **never** stores the code diff! When a PR opens, GitHub's webhook payload only carries metadata (repo name, PR number, commit SHA `head_sha`, installation ID), not the code changes.*
@@ -267,7 +267,7 @@ Explain it like telling a short story in 5 steps:
 
 #### Q17: "What makes this a 'distributed architecture,' and what distributed-system challenges did you have to solve?"
 > *"A distributed architecture means your application isn't one big monolith sharing memory on one computer—instead, multiple independent processes run across multiple servers and communicate strictly over a network while behaving like one unified system.*
-> *In our platform, 5 FastAPI services (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`) and 2 Celery workers (`webhook-worker`, `learner-worker`) run in separate Docker containers across 2 `t3.medium` EC2 nodes spanning 2 AWS Availability Zones, backed by separate managed servers for RDS PostgreSQL (`5432`) and ElastiCache Redis (`6379`).*
+> *In our platform, 5 FastAPI services (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`) and 2 Celery workers (`webhook-worker`, `learner-worker`) run in separate Docker containers across 3 `t3.small` EC2 nodes spanning 2 AWS Availability Zones, backed by separate managed servers for RDS PostgreSQL (`5432`) and ElastiCache Redis (`6379`).*
 > *Splitting software across machines creates classic distributed-system problems, which we addressed directly:*
 > *1. **Ephemeral IPs & Service Discovery:** Pods crash, scale, and get new IPs every deployment—so services talk via permanent Kubernetes `ClusterIP` CoreDNS names (`http://orchestrator:8002`) instead of Pod IPs.*
 > *2. **Partial Failures & Timeouts:** Any network hop can stall or fail, so every HTTP boundary enforces explicit `httpx` timeouts (`10s`/`30s`/`60s`/`120s`) and `reviewer` degrades gracefully from inline comments (`422`) to a summary review.*
@@ -275,8 +275,8 @@ Explain it like telling a short story in 5 steps:
 
 #### Q18: "If `hpa.yaml` scales Pods up, do your EC2 machines (`min_size=1, max_size=3`) automatically scale too?"
 > *"They are **two completely independent scaling layers** in Kubernetes:*
-> *1. **Layer 1 — Pod Scaling ([`infra/k8s/hpa.yaml`](../infra/k8s/hpa.yaml)):** Each `t3.medium` EC2 node (`2 vCPU / 4 GB RAM`) comfortably fits ~6–8 microservice Pods (since each requests `200m CPU / 256Mi RAM`). When CPU exceeds 70%, HPA scales `orchestrator` (`2 -> 6` Pods) and the Kubernetes Scheduler packs those new Pods onto free space inside your existing 2 EC2 machines first.*
-> *2. **Layer 2 — EC2 Machine Scaling ([`infra/terraform/main.tf`](../infra/terraform/main.tf#L123-L132)):** Terraform sets the AWS Auto Scaling Group bounds (`min_size = 1`, `desired_size = 2`, `max_size = 3`) during provisioning and then stops—**Kubernetes never talks to Terraform!** Right now, if both EC2 nodes fill up, extra Pods wait in `Pending` (`Insufficient cpu/memory`). To automatically scale EC2 machines in production, you install **Cluster Autoscaler** (or **Karpenter**) inside EKS with IAM permissions so Kubernetes watches `Pending` Pods and calls AWS Auto Scaling APIs directly to spin up node #3—and drains/removes it when idle."*
+> *1. **Layer 1 — Pod Scaling ([`infra/k8s/hpa.yaml`](../infra/k8s/hpa.yaml)):** Each `t3.small` EC2 node (`2 vCPU / 2 GiB RAM`, ~`1.37 GiB` allocatable) fits ~4–5 microservice Pods (since each requests `200m CPU / 256Mi RAM`, max 11 pods/node). When CPU exceeds 70%, HPA scales `orchestrator` (`2 -> 6` Pods) and the Kubernetes Scheduler packs those new Pods onto free space inside your existing 3 EC2 machines first.*
+> *2. **Layer 2 — EC2 Machine Scaling ([`infra/terraform/main.tf`](../infra/terraform/main.tf#L127-L141)):** Terraform sets the AWS Auto Scaling Group bounds (`min_size = 2`, `desired_size = 3`, `max_size = 5`) during provisioning and then stops—**Kubernetes never talks to Terraform!** Right now, if all 3 EC2 nodes fill up, extra Pods wait in `Pending` (`Insufficient cpu/memory`). To automatically scale EC2 machines in production, you install **Cluster Autoscaler** (or **Karpenter**) inside EKS with IAM permissions so Kubernetes watches `Pending` Pods and calls AWS Auto Scaling APIs directly to spin up nodes #4–5—and drains/removes them when idle."*
 
 #### Q19: "How do your Kubernetes YAML files on GitHub actually execute inside AWS EKS?"
 > *"GitHub itself is just file storage—AWS EKS never pulls or executes `.yaml` manifests from GitHub automatically. Execution happens in **two phases**:*
@@ -367,6 +367,58 @@ Explain it like telling a short story in 5 steps:
 #### Q34: "Break-It Question: In `orchestrator/main.py`, what happens if `reviewer:8003` fails when forwarding findings?"
 > *"In [`services/orchestrator/main.py`](../services/orchestrator/main.py#L81-L114), Orchestrator saves all AI `Finding` rows into PostgreSQL first, and then sends `POST http://reviewer:8003/post-review` inside a `try/except httpx.HTTPError` block. Right now, if `reviewer` is down or returns a `500`, Orchestrator prints `[WARN] Failed to forward to reviewer` and still returns `202 {"status": "accepted"}`!*
 > *The upside is we don't lose the expensive LLM findings (they're already safely stored in RDS). The trade-off is that Celery thinks `analyze_pr` succeeded, nothing gets posted on GitHub, and `pull_requests.status` remains `'pending'` forever. In production, the cleanest fix is either letting transient `5xx` errors raise so Celery retries `analyze_pr` (or better: having `orchestrator` push a separate lightweight Celery task onto a `publish` queue so `reviewer` can retry posting without re-running the expensive 4-agent OpenAI call!)."*
+
+#### Q35: "Walk me through how the 6 layers in `infra/terraform/main.tf` connect to each other."
+> *"Terraform builds the dependency graph automatically by passing one resource's `id`, `name`, `arn`, or `subnet_ids` into another—and then the runtime layers connect through `outputs.tf`, Infisical, and Kubernetes:*
+> ```text
+> 1. module.vpc
+>    ├── vpc_id ──────────────┬──► 2. module.eks (line 81)
+>    │                        ├──► 3. aws_security_group.rds (line 153)
+>    │                        └──► 3. aws_security_group.elasticache (line 185)
+>    ├── public_subnets ──────┬──► 2. module.eks (line 82)
+>    │                        ├──► 4. aws_db_subnet_group.main (line 219) ──► postgres (line 236)
+>    │                        └──► 4. aws_elasticache_subnet_group.main (line 247) ──► redis (line 260)
+>    ├── cidr "10.0.0.0/16" ──────► 3. SG ingress rules (lines 165, 196)  [lets EKS Pods reach DB/Redis]
+>    └── public_subnet_tags ──────► ALB Controller discovers public subnets for ALBs (lines 61–64)
+>
+> 3. Security Groups
+>    ├── aws_security_group.rds.id ─────────► 4. aws_db_instance.postgres (line 237)
+>    └── aws_security_group.elasticache.id ─► 4. aws_elasticache_cluster.redis (line 261)
+>
+> 5. IAM Policy (LBC)
+>    └── aws_iam_policy.lbc.arn + module.eks node iam_role_name
+>        └──► aws_iam_role_policy_attachment.lbc (lines 314–317)  [connects 5 ──► 2]
+>
+> 6. S3 & 6 ECR Repos (standalone in Terraform)
+>    └── Not referenced by other Terraform blocks; connected later by CI/CD & K8s manifests.
+> ```
+> *1. **Inside Terraform:** `module.vpc` feeds `vpc_id` and `public_subnets` into `module.eks` ([`main.tf#L81-L82`](../infra/terraform/main.tf#L81-L82)), both Security Groups ([`#L153`](../infra/terraform/main.tf#L153), [`#L185`](../infra/terraform/main.tf#L185), ingress `10.0.0.0/16` at [`#L165`](../infra/terraform/main.tf#L165) & [`#L196`](../infra/terraform/main.tf#L196)), and the DB/Redis subnet groups ([`#L219`](../infra/terraform/main.tf#L219), [`#L247`](../infra/terraform/main.tf#L247)). Those subnet groups and SG IDs wire into Postgres ([`#L236-L237`](../infra/terraform/main.tf#L236-L237)) and Redis ([`#L260-L261`](../infra/terraform/main.tf#L260-L261)), and `aws_iam_role_policy_attachment.lbc` ([`#L314-L317`](../infra/terraform/main.tf#L314-L317)) attaches the ALB Controller policy to the EKS node role.*
+> *2. **Outside Terraform (runtime/CI):** Pods reach RDS/Redis via [`outputs.tf`](../infra/terraform/outputs.tf) → Infisical (`DATABASE_URL`, `REDIS_URL`) → `app-secrets`; GitHub Actions deploys to EKS/ECR via `access_entries` ([`#L91-L103`](../infra/terraform/main.tf#L91-L103)) and `infra/k8s/*.yaml`; and the ALB Controller discovers subnets via `public_subnet_tags` ([`#L61-L64`](../infra/terraform/main.tf#L61-L64))."*
+
+#### Q36: "Every service has a `Dockerfile`, but `gateway.yaml` only has one `image:` line—how does AWS know what to build, where to store it, and how EKS pulls it?"
+> *"AWS never reads our `Dockerfile`s directly—three separate steps connect `Dockerfile` → ECR → EKS:*
+> ```text
+> 1. BUILD & PUSH (GitHub Actions: service-ci.yml)
+>    services/gateway/Dockerfile
+>       │  docker build -t <ID>.dkr.ecr.us-east-1.amazonaws.com/gateway:$GITHUB_SHA
+>       ▼
+>    AWS ECR (repo named "gateway", created by main.tf)
+>
+> 2. POINT EKS AT THAT EXACT ADDRESS (K8s manifest + CI)
+>    gateway.yaml line 80: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gateway:latest
+>       │  (replaced with real 12-digit ID on apply; later updated to :$GITHUB_SHA by CI)
+>       ▼
+>    EKS Control Plane schedules Pod onto an EC2 worker node
+>
+> 3. AUTHENTICATE & PULL (EC2 Worker Node → ECR)
+>    kubelet on EC2 node reads the full `image:` URL
+>       │  uses the node's IAM Role (auto-attached AmazonEC2ContainerRegistryReadOnly)
+>       ▼
+>    Pulls layers from private ECR → starts container on port 8000
+> ```
+> *1. **Build & Push:** Each thin workflow like [`gateway.yml`](../.github/workflows/gateway.yml#L16-L20) calls [`service-ci.yml`](../.github/workflows/service-ci.yml#L69-L80), which logs into ECR (`amazon-ecr-login@v2`), builds `-f ./services/$SERVICE/Dockerfile .` on the Ubuntu runner, and pushes both `:$GITHUB_SHA` and `:latest` into the matching ECR repo created in [`main.tf#L332-L340`](../infra/terraform/main.tf#L332-L340).*
+> *2. **Exact Address:** That single `image:` line in [`gateway.yaml#L80`](../infra/k8s/gateway.yaml#L80) encodes everything—account ID (substituted at apply time), region (`us-east-1`), repo name (`gateway`), and tag (`:latest`, then updated live to `:$GITHUB_SHA` by `kubectl set image` at [`service-ci.yml#L110-L113`](../.github/workflows/service-ci.yml#L110-L113)).*
+> *3. **Passwordless Pull:** No `imagePullSecrets` is needed because `terraform-aws-modules/eks/aws` ([`main.tf#L74-L139`](../infra/terraform/main.tf#L74-L139)) auto-attaches `AmazonEC2ContainerRegistryReadOnly` to our EC2 worker node IAM role, so `kubelet` fetches temporary ECR credentials automatically and pulls the image layers."*
 
 ---
 

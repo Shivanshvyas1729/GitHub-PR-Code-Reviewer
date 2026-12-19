@@ -535,7 +535,7 @@ The cloud infrastructure foundation is defined using Terraform:
 | File | Purpose | Key Resources Defined |
 |---|---|---|
 | [`infra/terraform/variables.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/variables.tf) | Configurable Inputs | `region` (`us-east-1`), `cluster_name`, `db_password` (sensitive), `environment` |
-| [`infra/terraform/main.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf) | Cloud Resources | VPC (`10.0.0.0/16`), EKS v1.32 (`2x t3.medium`), RDS Postgres 15, ElastiCache Redis 7, S3 bucket, 6 ECR repos, IAM policy for ALB Controller |
+| [`infra/terraform/main.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf) | Cloud Resources | VPC (`10.0.0.0/16`), EKS v1.32 (`3x t3.small`, Free Plan eligible), RDS Postgres 15, ElastiCache Redis 7, S3 bucket (`ai-code-reviewer-reports-<AWS_ACCOUNT_ID>`), 6 ECR repos, IAM policy for ALB Controller |
 | [`infra/terraform/outputs.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/outputs.tf) | Exported Endpoints | `eks_cluster_endpoint`, `rds_endpoint`, `redis_endpoint`, ECR repository URLs |
 
 > [!NOTE]
@@ -550,6 +550,85 @@ The cloud infrastructure foundation is defined using Terraform:
 > * **No NAT Gateway (`enable_nat_gateway = false`):** Matches the reference architecture and saves ~\$35–\$70/month across 2 AZs. EKS nodes sit in public subnets (`map_public_ip_on_launch = true`) and reach OpenAI/GitHub directly via the free Internet Gateway (IGW).
 > * **Database & Cache Isolation:** Even without private subnets, RDS PostgreSQL (`5432`) and ElastiCache Redis (`6379`) remain unreachable from the public internet via `publicly_accessible = false` and Security Groups locked strictly to VPC CIDR `10.0.0.0/16`.
 > * See [building_phase.md (Phase 10.5 & 10.6)](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/building_phase.md#L2352-L2435) for the full WHAT/WHY/WHEN/HOW resource blueprint and VPC traffic-flow diagram.
+
+### How the 6 Terraform Sections Connect ([`infra/terraform/main.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf))
+
+The 6 sections in `main.tf` are wired together by Terraform resource references (passing one block's `id`, `name`, `arn`, or `subnet_ids` into another), which defines Terraform's dependency graph:
+
+```text
+1. module.vpc
+   ├── vpc_id ──────────────┬──► 2. module.eks (line 81)
+   │                        ├──► 3. aws_security_group.rds (line 153)
+   │                        └──► 3. aws_security_group.elasticache (line 185)
+   ├── public_subnets ──────┬──► 2. module.eks (line 82)
+   │                        ├──► 4. aws_db_subnet_group.main (line 219) ──► postgres (line 236)
+   │                        └──► 4. aws_elasticache_subnet_group.main (line 247) ──► redis (line 260)
+   ├── cidr "10.0.0.0/16" ──────► 3. SG ingress rules (lines 165, 196)  [lets EKS Pods reach DB/Redis]
+   └── public_subnet_tags ──────► ALB Controller discovers public subnets for ALBs (lines 61–64)
+
+3. Security Groups
+   ├── aws_security_group.rds.id ─────────► 4. aws_db_instance.postgres (line 237)
+   └── aws_security_group.elasticache.id ─► 4. aws_elasticache_cluster.redis (line 261)
+
+5. IAM Policy (LBC)
+   └── aws_iam_policy.lbc.arn + module.eks node iam_role_name
+       └──► aws_iam_role_policy_attachment.lbc (lines 314–317)  [connects 5 ──► 2]
+
+6. S3 & 6 ECR Repos (standalone in Terraform)
+   └── Not referenced by other Terraform blocks; connected later by CI/CD & K8s manifests.
+```
+
+#### Exact Connection Lines in `infra/terraform/main.tf`
+* **1 → 2 (VPC to EKS):** [`main.tf#L81-L82`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L81-L82) (`vpc_id = module.vpc.vpc_id`, `subnet_ids = module.vpc.public_subnets`)
+* **1 → 3 (VPC to Firewalls):** [`main.tf#L153`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L153) & [`main.tf#L185`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L185) (`vpc_id`), plus `cidr_blocks = ["10.0.0.0/16"]` at [`main.tf#L165`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L165) & [`main.tf#L196`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L196)
+* **1 → 4 (VPC Subnets to DB & Redis):** `aws_db_subnet_group.main` ([`main.tf#L219`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L219)) → `postgres` ([`main.tf#L236`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L236)), and `aws_elasticache_subnet_group.main` ([`main.tf#L247`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L247)) → `redis` ([`main.tf#L260`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L260))
+* **3 → 4 (Firewalls to DB & Redis):** `vpc_security_group_ids = [aws_security_group.rds.id]` ([`main.tf#L237`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L237)) and `security_group_ids = [aws_security_group.elasticache.id]` ([`main.tf#L261`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L261))
+* **5 → 2 (IAM to EKS Nodes):** `aws_iam_role_policy_attachment.lbc` ([`main.tf#L314-L317`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L314-L317)) attaches `aws_iam_policy.lbc.arn` to `module.eks.eks_managed_node_groups["default"].iam_role_name`
+
+#### Connections That Happen *Outside* Terraform (at Runtime / CI Time)
+* **EKS Pods → RDS / Redis:** Allowed by the `10.0.0.0/16` SG ingress rules, wired via [`outputs.tf`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/outputs.tf) → Infisical (`DATABASE_URL`, `REDIS_URL`) → EKS Secret `app-secrets`.
+* **GitHub Actions / EKS → ECR (6) & EKS (2):** Wired via `access_entries` ([`main.tf#L91-L103`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L91-L103)), the `github-actions-ai-reviewer` IAM role, and `infra/k8s/*.yaml` image URLs.
+* **ALB Controller → VPC (1):** Discovers public subnets via `public_subnet_tags` ([`main.tf#L61-L64`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L61-L64)) and creates ALBs using the IAM policy from section 5.
+
+### How `Dockerfile` → ECR → EKS Works (Why a Single `image:` Line Is Enough)
+
+**AWS never reads your `Dockerfile`s directly.** A `Dockerfile` is only used **once** on GitHub's Ubuntu runner to build a container image. From there, three separate mechanisms connect `Dockerfile` → **ECR** → **EKS**:
+
+```text
+1. BUILD & PUSH (GitHub Actions: service-ci.yml)
+   services/gateway/Dockerfile
+      │  docker build -t <ID>.dkr.ecr.us-east-1.amazonaws.com/gateway:$GITHUB_SHA
+      ▼
+   AWS ECR (repo named "gateway", created by main.tf)
+
+2. POINT EKS AT THAT EXACT ADDRESS (K8s manifest + CI)
+   gateway.yaml line 80: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gateway:latest
+      │  (replaced with real 12-digit ID on apply; later updated to :$GITHUB_SHA by CI)
+      ▼
+   EKS Control Plane schedules Pod onto an EC2 worker node
+
+3. AUTHENTICATE & PULL (EC2 Worker Node → ECR)
+   kubelet on EC2 node reads the full `image:` URL
+      │  uses the node's IAM Role (auto-attached AmazonEC2ContainerRegistryReadOnly)
+      ▼
+   Pulls layers from private ECR → starts container on port 8000
+```
+
+1. **Build & Push (`Dockerfile` → ECR):**
+   Each thin caller (e.g., [`gateway.yml#L16-L20`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/.github/workflows/gateway.yml#L16-L20)) passes `service: gateway` to [`service-ci.yml#L69-L80`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/.github/workflows/service-ci.yml#L69-L80), which logs into ECR via `amazon-ecr-login@v2`, builds from `./services/$SERVICE/Dockerfile`, and pushes both `:$GITHUB_SHA` and `:latest` to the matching ECR repository created by [`main.tf#L332-L340`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L332-L340) (`name = "gateway"`). Same pattern for all 5 services plus `evaluate` in [`evaluate.yml#L40-L43`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/.github/workflows/evaluate.yml#L40-L43).
+2. **Why one `image:` line is enough to locate it:**
+   The line in [`gateway.yaml#L80`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/k8s/gateway.yaml#L80) is a globally unique container address:
+
+   | Segment | Meaning |
+   |---|---|
+   | `<AWS_ACCOUNT_ID>` | AWS account owning the registry (injected via `envsubst` / PowerShell `-replace` on first apply) |
+   | `.dkr.ecr.us-east-1.amazonaws.com` | AWS ECR endpoint for region `us-east-1` |
+   | `/gateway` | Exact ECR repo name (`aws_ecr_repository.gateway` in `main.tf`) |
+   | `:latest` (or `:$GITHUB_SHA`) | Image tag to pull inside that repo |
+
+   On subsequent pushes to `main`, [`service-ci.yml#L110-L113`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/.github/workflows/service-ci.yml#L110-L113) swaps that tag live in EKS using `kubectl set image` (including `extra_deployment` for `webhook-worker` and `learner-worker`).
+3. **How EKS pulls from private ECR with no password or `imagePullSecrets`:**
+   `terraform-aws-modules/eks/aws` ([`main.tf#L74-L141`](file:///c:/Users/DELL/Desktop/git_hub_code_reviewer/infra/terraform/main.tf#L74-L141)) automatically attaches **`AmazonEC2ContainerRegistryReadOnly`** to your `t3.small` worker node IAM role. When a Pod lands on an EC2 node, `kubelet` uses that node role to fetch a temporary ECR token automatically, pulls the image layers over HTTPS, caches them on disk, and starts the container.
 
 ---
 

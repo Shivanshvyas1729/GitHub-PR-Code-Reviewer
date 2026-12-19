@@ -1936,12 +1936,12 @@ Before running any Kubernetes workloads in the cloud, you must provision the und
 flowchart TD
     subgraph TF["Terraform Cloud Foundation (infra/terraform/)"]
         VPC["🌐 AWS VPC (10.0.0.0/16)<br/>Public Subnets & Internet Gateway"]
-        EKS["☸️ AWS EKS Cluster v1.32<br/>Node Group: 2x t3.medium"]
+        EKS["☸️ AWS EKS Cluster v1.32<br/>Node Group: 3x t3.small"]
         RDS["🗄️ AWS RDS PostgreSQL 15<br/>db.t3.micro (codereviewer)"]
         REDIS["⚡ AWS ElastiCache Redis 7.0<br/>cache.t3.micro"]
         ECR["📦 AWS ECR Repositories<br/>gateway, webhook, orchestrator, reviewer, learner, evaluate"]
         IAM["🔐 IAM Policies & Roles<br/>AWS Load Balancer Controller Policy"]
-        S3["🪣 AWS S3 Bucket<br/>ai-code-reviewer-reports"]
+        S3["🪣 AWS S3 Bucket<br/>ai-code-reviewer-reports-<AWS_ACCOUNT_ID>"]
         
         VPC --> EKS
         VPC --> RDS
@@ -1967,7 +1967,7 @@ flowchart TD
 2. **The 4-Tier Infrastructure Stack:**
    - **Tier 1 (Networking):** AWS VPC, CIDR `10.0.0.0/16`, Subnets (`10.0.1.0/24`, `10.0.2.0/24`), Route Tables, Internet Gateway.
    - **Tier 2 (Managed Data & Storage):** RDS PostgreSQL (`5432`), ElastiCache Redis (`6379`), S3 Bucket for PR reports, and Security Groups restricting access to VPC traffic.
-   - **Tier 3 (Compute & Container Registry):** EKS Managed Kubernetes (`v1.32`), EC2 Node Groups (`t3.medium`), 6 AWS ECR Private Repositories.
+   - **Tier 3 (Compute & Container Registry):** EKS Managed Kubernetes (`v1.32`), EC2 Node Groups (`3x t3.small`, AWS Free Plan eligible), 6 AWS ECR Private Repositories.
    - **Tier 4 (Security & Permissions):** IAM Policy for AWS Load Balancer Controller (`lbc`), EKS Access Entries for CI/CD GitHub Actions.
 
 ---
@@ -1991,7 +1991,7 @@ When prompting an AI to generate Terraform code for modern cloud architectures, 
 > *"Write clean, modular Terraform code for AWS in 3 files (`variables.tf`, `main.tf`, `outputs.tf`).*
 > * *Use AWS provider `~> 5.0` with configurable `region`, `cluster_name`, and sensitive `db_password`.*
 > * *Use official terraform-aws-modules for VPC (`~> 5.0`) with CIDR `10.0.0.0/16`, 2 AZs, public subnets tagged for EKS (`kubernetes.io/role/elb = 1`).*
-> * *Use terraform-aws-modules for EKS (`~> 20.0`) with Kubernetes 1.32, public endpoint access, `t3.medium` managed node group (min 1, max 3, desired 2).*
+> * *Use terraform-aws-modules for EKS (`~> 20.0`) with Kubernetes 1.32, public endpoint access, `t3.small` managed node group (min 2, max 5, desired 3 — AWS Free Plan eligible).*
 > * *Include RDS PostgreSQL 15 (`db.t3.micro`) and ElastiCache Redis 7 (`cache.t3.micro`) with security groups locked to VPC CIDR.*
 > * *Include an IAM policy for AWS Load Balancer Controller attached to the node group role.*
 > * *Include 6 ECR repositories (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`, `evaluate`) with `force_delete = true`.*
@@ -2165,11 +2165,11 @@ module "eks" {
 
   eks_managed_node_groups = {
     default = {
-      instance_types = ["t3.medium"]
+      instance_types = ["t3.small"]
 
-      min_size     = 1
-      max_size     = 3
-      desired_size = 2
+      min_size     = 2
+      max_size     = 5
+      desired_size = 3
     }
   }
 
@@ -2326,7 +2326,7 @@ resource "aws_iam_role_policy_attachment" "lbc" {
 }
 
 resource "aws_s3_bucket" "reports" {
-  bucket = "ai-code-reviewer-reports"
+  bucket = "ai-code-reviewer-reports-${data.aws_caller_identity.current.account_id}"
 
   tags = {
     Environment = var.environment
@@ -2402,12 +2402,12 @@ resource "aws_ecr_repository" "evaluate" {
 |---|---|---|---|---|
 | **`terraform` + `provider "aws"` + `data.aws_caller_identity`** | AWS provider plugin (`~> 5.0`), region config, dynamic AWS Account ID lookup | Enables Terraform to call AWS APIs and avoids hardcoding your 12-digit Account ID in IAM ARNs | At `terraform init` & every `plan`/`apply` | Downloads AWS provider binary into `.terraform/` and signs API calls with local AWS CLI credentials |
 | **`module "vpc"`** | Isolated `10.0.0.0/16` network with 2 public subnets across 2 AZs (`us-east-1a`, `us-east-1b`) | AWS ALB requires at least 2 AZs; isolates internal VPC traffic from raw public access | Provisioned first; EKS, RDS, and Redis plug into it | Creates VPC, subnets, route tables, and Internet Gateway (`IGW`), tagging subnets for ALB discovery |
-| **`module "eks"`** | Managed Kubernetes v1.32 control plane + `2x t3.medium` managed EC2 nodes (scales 1–3) | Eliminates manual `etcd`/master management; `t3.medium` (4GB RAM) prevents Python/LangGraph `OOMKilled` | Runs 24/7 hosting all microservices and workers | Provisions redundant control plane + `access_entries` granting GitHub Actions cluster admin permissions |
+| **`module "eks"`** | Managed Kubernetes v1.32 control plane + `3x t3.small` managed EC2 nodes (scales 2–5, AWS Free Plan eligible) | Eliminates manual `etcd`/master management; `3x t3.small` (~1.37 GiB allocatable RAM each, max 11 pods/node) fits all 13 app Pods + system Pods on AWS Free Plan (~$46/mo). Bump to 4+ nodes or `2x m7i-flex.large` for monitoring/HPA headroom | Runs 24/7 hosting all microservices and workers | Provisions redundant control plane + `access_entries` granting GitHub Actions cluster admin permissions |
 | **`aws_security_group` (`rds`, `elasticache`)** | Stateful hypervisor firewalls for Postgres (`5432`) and Redis (`6379`) | Blocks all public internet connection attempts even if credentials leaked | Evaluated on every incoming TCP packet | Allows ingress **only** from VPC CIDR `10.0.0.0/16`; silently drops external IPs |
 | **`aws_db_instance.postgres`** | Managed PostgreSQL 15 (`db.t3.micro`, 20GB, `codereviewer`) | Pod disks are ephemeral; RDS provides persistent storage, backups, and patching | Migrations (`db-migrate`), PR logs (`webhook`), findings/rules (`orchestrator`, `learner`) | Deployed with `publicly_accessible = false` and `rds` SG; outputs private DNS hostname for `secret.yaml` |
 | **`aws_elasticache_cluster.redis`** | Managed in-memory Redis 7 (`cache.t3.micro`, 1 node) | GitHub enforces a 10s webhook timeout while AI reviews take 30–60s; decouples intake from processing | Continuously as Celery broker (`webhook` & `learning` queues) | Runs in RAM on port `6379`; outputs endpoint for `REDIS_URL` in `configmap.yaml` |
 | **`aws_iam_policy.lbc` + attachment** | IAM policy for AWS Load Balancer Controller attached to EKS node IAM role | Pods have zero AWS API access by default; without this, applying `ingress.yaml` fails with `AccessDenied` | Whenever Kubernetes `Ingress` resources are created/updated | Grants controller permissions (`elasticloadbalancing:*`, `ec2:*SecurityGroup*`, `acm:*`) to provision ALBs |
-| **`aws_s3_bucket.reports`** | S3 bucket `ai-code-reviewer-reports` | Durable object storage for PR review reports and evaluation artifacts | When storing/archiving review reports | Standard AWS S3 bucket tagged by `var.environment` |
+| **`aws_s3_bucket.reports`** | S3 bucket `ai-code-reviewer-reports-${data.aws_caller_identity.current.account_id}` | Durable object storage for PR review reports and evaluation artifacts; Account ID suffix avoids global `409 BucketAlreadyExists` | When storing/archiving review reports | Standard AWS S3 bucket tagged by `var.environment` |
 | **`aws_ecr_repository` (×6)** | Private Docker registries (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`, `evaluate`) | Avoids public Docker Hub rate limits and keeps proprietary code private inside AWS | CI/CD pushes images; EKS pulls images on pod start | `force_delete = true` ensures `terraform destroy` cleanly removes repos even if images exist |
 | **`variables.tf` & `outputs.tf`** | Parameterized inputs (`sensitive = true` on `db_password`) and exported endpoints | Reuses one codebase for staging/prod without hardcoding; hands AWS endpoints to Kubernetes | Inputs before `apply`; outputs printed after `apply` | `outputs.tf` exports `rds_endpoint`, `redis_endpoint`, `eks_cluster_endpoint`, and ECR URLs for `infra/k8s/` |
 

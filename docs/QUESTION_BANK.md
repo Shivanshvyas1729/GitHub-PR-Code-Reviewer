@@ -1,6 +1,6 @@
 # AI Code Reviewer: Complete Interview Question Bank
 
-This file contains **all 142 interview questions** across your entire project—covering end-to-end architecture, microservices, Redis/Celery, PostgreSQL/Alembic, LangGraph AI agents, RAGAS evaluation, Kubernetes, Dockerfiles, Terraform, GitHub Actions CI/CD, production failure scenarios ("Break-It" questions), and System Design.
+This file contains **all 144 interview questions** across your entire project—covering end-to-end architecture, microservices, Redis/Celery, PostgreSQL/Alembic, LangGraph AI agents, RAGAS evaluation, Kubernetes, Dockerfiles, Terraform, GitHub Actions CI/CD, production failure scenarios ("Break-It" questions), and System Design.
 
 For **every single question**, you get:
 1. **Detailed Explanation:** Plain-English, step-by-step breakdown of **how your repo actually works**, **why it is designed that way**, and **what breaks or changes at scale**.
@@ -420,10 +420,10 @@ For **every single question**, you get:
 ### Q48. Why use **ALB alone** (`ingressClassName: alb` with `target-type: ip`) instead of **ALB + NGINX Ingress**?
 * **Detailed Explanation:** Stacking an AWS Load Balancer in front of an NGINX Ingress Deployment inside EKS adds complexity without solving any requirement we currently have:
   * **Fewer Network Hops (`target-type: ip`):** ALB $\rightarrow$ Pod IP directly beats ALB $\rightarrow$ NodePort $\rightarrow$ NGINX Pod $\rightarrow$ `gateway` Pod.
-  * **Saves Scarce EC2 RAM/CPU:** On two `t3.medium` nodes (4 GB RAM each), skipping extra NGINX Ingress controller pods saves memory and operational maintenance for our 7 app Deployments.
+  * **Saves Scarce EC2 RAM/CPU:** On three `t3.small` nodes (2 GiB RAM each), skipping extra NGINX Ingress controller pods saves memory and operational maintenance for our 7 app Deployments.
   * **Native AWS Integration:** The AWS Load Balancer Controller gives direct ALB target-group `/health` checks and clean one-annotation ACM HTTPS/TLS termination. *(We'd only add NGINX if we needed complex custom Lua scripting or multi-cloud portability off AWS.)*
 * **Lines to Tell the Interviewer:**
-  > *"On AWS EKS, the AWS Load Balancer Controller lets our ALB route directly to Pod VPC IPs via `target-type: ip`. Skipping an extra NGINX layer avoids an additional network hop, saves CPU and memory on our two `t3.medium` nodes, and gives us native ALB target-group health checks."*
+  > *"On AWS EKS, the AWS Load Balancer Controller lets our ALB route directly to Pod VPC IPs via `target-type: ip`. Skipping an extra NGINX layer avoids an additional network hop, saves CPU and memory on our three `t3.small` nodes, and gives us native ALB target-group health checks."*
 
 ### Q49. Why is `gateway-lb` (`type: LoadBalancer`) commented out in `gateway.yaml`, and what happens if both it and `gateway-ingress` are active?
 * **Detailed Explanation:** Look at [`infra/k8s/gateway.yaml`](../infra/k8s/gateway.yaml): `gateway` (`type: ClusterIP`) is active for `gateway-ingress`, while `gateway-lb` (`type: LoadBalancer`) is intentionally commented out at the bottom:
@@ -466,7 +466,7 @@ For **every single question**, you get:
   * **`requests` (Guaranteed Scheduling Floor):** Tells the Kubernetes Scheduler *"Only place this Pod on an EC2 node that has at least `0.2` CPU and `256Mi` RAM free."* Also serves as the denominator for HPA CPU percentage (`70%` of `200m` = `140m`).
   * **`limits` (Hard Ceiling — CPU Throttles vs RAM Kills!):**
     1. **Exceeding CPU (`500m`):** CPU is compressible—Linux CFS kernel throttles the container slightly slower until the next period without killing anything.
-    2. **Exceeding Memory (`512Mi`):** RAM cannot be throttled—if a massive diff leaks memory past `512Mi`, the Linux kernel immediately kills the container with **`OOMKilled` (Exit Code `137`)** so one runaway Pod never crashes the entire `t3.medium` node and its neighboring Pods.
+    2. **Exceeding Memory (`512Mi`):** RAM cannot be throttled—if a massive diff leaks memory past `512Mi`, the Linux kernel immediately kills the container with **`OOMKilled` (Exit Code `137`)** so one runaway Pod never crashes the entire `t3.small` node and its neighboring Pods.
 * **Lines to Tell the Interviewer:**
   > *"`requests` reserve minimum CPU and RAM on an EC2 node when scheduling (and anchor HPA math), while `limits` cap burst usage. Exceeding the CPU limit merely throttles compute cleanly, whereas exceeding the memory limit triggers `OOMKilled` (`137`) to protect other Pods sharing the node."*
 
@@ -499,7 +499,7 @@ For **every single question**, you get:
 
 ### Q58. Why use Terraform before applying Kubernetes manifests?
 * **Detailed Explanation:** Kubernetes has a strict dependency boundary—it schedules containers *inside* an existing cluster, **not** the cloud network underneath it:
-  1. `infra/terraform/main.tf` provisions the entire AWS foundation first: VPC, subnets, Internet Gateway, Security Groups, EKS cluster + managed `t3.medium` node group, RDS PostgreSQL, ElastiCache Redis, S3 bucket, 6 private ECR registries, and LBC IAM policies.
+  1. `infra/terraform/main.tf` provisions the entire AWS foundation first: VPC, subnets, Internet Gateway, Security Groups, EKS cluster + managed `t3.small` node group, RDS PostgreSQL, ElastiCache Redis, S3 bucket, 6 private ECR registries, and LBC IAM policies.
   2. Only *after* `terraform apply` finishes (and outputs live endpoints like `rds_endpoint`, `redis_endpoint`, `ecr_*_url`, and `eks_cluster_name`) can `aws eks update-kubeconfig` + `kubectl apply -f infra/k8s/` deploy your containers onto that cluster.
 * **Lines to Tell the Interviewer:**
   > *"Kubernetes YAML manages workloads inside a cluster, but it can't provision AWS VPCs, subnets, EKS nodes, RDS databases, or ECR repos. Terraform builds the reproducible cloud foundation first so Kubernetes manifests and CI/CD pipelines have live endpoints and compute to deploy into."*
@@ -518,12 +518,12 @@ For **every single question**, you get:
 * **Lines to Tell the Interviewer:**
   > *"Turning off NAT Gateways (`enable_nat_gateway = false`) in staging saves ~\$70/month while letting Pods call OpenAI and GitHub through the free Internet Gateway—keeping RDS and Redis safely isolated with `publicly_accessible = false` and tight Security Groups. In strict production, I'd enable NAT Gateways across both AZs and move EKS nodes into private subnets."*
 
-### Q61. Why use AWS **EKS** instead of installing Kubernetes on plain EC2 instances, and why `t3.medium` nodes?
+### Q61. Why use AWS **EKS** instead of installing Kubernetes on plain EC2 instances, and why `3x t3.small` nodes?
 * **Detailed Explanation:** Self-managing Kubernetes control-plane servers (`kubeadm` on EC2) requires managing TLS certificate rotation, HA `etcd` quorums, and complex version upgrades by hand.
   * **Managed EKS (`cluster_version = "1.32"`):** AWS runs, patches, and scales the multi-AZ Kubernetes control plane and `etcd` reliably for ~$72/month while letting Terraform define worker node pools declaratively.
-  * **Why `2x t3.medium`:** Each `t3.medium` provides `2 vCPUs / 4 GB RAM` (8 GB total across 2 nodes). Since our 5 web Deployments (`replicas: 2`), `webhook-worker` (`2`), and `learner-worker` (`1`) each request `200m CPU / 256Mi RAM` alongside AWS system Pods (`coredns`, `aws-node`, LBC), smaller `t3.small` (2 GB) nodes run out of pod-IP slots and RAM quickly, whereas `t3.medium` fits comfortably on a lean budget.
+  * **Why `3x t3.small` (AWS Free Plan compatible):** New AWS Free Plan accounts block `t3.medium`. Each `t3.small` provides `2 vCPUs / 2 GiB RAM` (~`1.37 GiB` allocatable after EKS overhead) and max `11` pods/node (`9` non-DaemonSet). With 13 app/worker pods (`200m CPU / 256Mi RAM` each) plus `coredns` and `aws-load-balancer-controller`, `2x t3.small` runs out of RAM, whereas **`3x t3.small`** fits all 17 non-DaemonSet pods at ~$46/month (~$14/month cheaper than `2x t3.medium`). *(Trade-off: tight RAM headroom — bump `desired_size = 4` or move to `2x m7i-flex.large` when adding Prometheus/Grafana or heavy HPA scaling.)*
 * **Lines to Tell the Interviewer:**
-  > *"Managed EKS removes the operational burden of patching `etcd` and maintaining highly available Kubernetes control-plane nodes manually. Choosing two `t3.medium` worker nodes gives 8 GB combined RAM and plenty of VPC pod-IP headroom for all 7 Deployments plus system pods without paying for oversized EC2 instances."*
+  > *"Managed EKS removes the operational burden of patching `etcd` and maintaining highly available Kubernetes control-plane nodes manually. Because AWS Free Plan accounts restrict `t3.medium`, we right-sized to three `t3.small` nodes (`min=2, desired=3, max=5`), which fit all 13 app pods plus CoreDNS and the ALB controller within VPC pod-IP and allocatable memory limits at lower cost—and we can scale to 4 nodes or `m7i-flex.large` when adding monitoring."*
 
 ### Q62. Why create 6 private **ECR** repositories instead of pulling images from public Docker Hub?
 * **Detailed Explanation:** Terraform provisions 6 private registries (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`, `evaluate`):
@@ -547,12 +547,12 @@ For **every single question**, you get:
 * **Lines to Tell the Interviewer:**
   > *"In staging we attached `aws_iam_policy.lbc` to the node group IAM role for simplicity, which means all Pods on those nodes technically inherit it. In enterprise production, I'd switch to IRSA via EKS's OIDC provider so strictly the `aws-load-balancer-controller` ServiceAccount receives those AWS permissions—principle of least privilege."*
 
-### Q65. Why provision an **S3** bucket (`ai-code-reviewer-reports`) alongside PostgreSQL?
+### Q65. Why provision an **S3** bucket (`ai-code-reviewer-reports-<AWS_ACCOUNT_ID>`) alongside PostgreSQL?
 * **Detailed Explanation:** Databases (`RDS`) and object storage (`S3`) are optimized for completely different data sizes:
   * **PostgreSQL (`findings`, `patterns`, `pull_requests`):** Fast indexed querying over small structured rows (UUIDs, line numbers, short descriptions, counters).
-  * **S3 (`ai-code-reviewer-reports`):** Cheap, virtually unlimited blob storage for future bulky artifacts—such as exported RAGAS JSON/HTML evaluation reports, long archived review dumps (>90 days old), or diff snapshots—preventing 20 GB `db.t3.micro` disk bloat and slow RDS backups.
+  * **S3 (`ai-code-reviewer-reports-${data.aws_caller_identity.current.account_id}`):** Cheap, virtually unlimited blob storage for future bulky artifacts—such as exported RAGAS JSON/HTML evaluation reports, long archived review dumps (>90 days old), or diff snapshots—preventing 20 GB `db.t3.micro` disk bloat and slow RDS backups. The Account ID suffix guarantees global uniqueness and prevents `409 BucketAlreadyExists`.
 * **Lines to Tell the Interviewer:**
-  > *"PostgreSQL handles structured, indexed relational queries over active PRs and findings, while Terraform provisions the `ai-code-reviewer-reports` S3 bucket for bulky static artifacts—like exported evaluation reports or archived logs—so they never bloat RDS storage or slow down backups."*
+  > *"PostgreSQL handles structured, indexed relational queries over active PRs and findings, while Terraform provisions an account-scoped `ai-code-reviewer-reports-<account-id>` S3 bucket for bulky static artifacts—like exported evaluation reports or archived logs—so they never bloat RDS storage and never collide globally on S3 bucket names."*
 
 ### Q66. How would you store Terraform state safely when working in a team (S3 remote state + DynamoDB locking)?
 * **Detailed Explanation:** By default Terraform writes `terraform.tfstate` onto your local laptop—which breaks completely in team workflows (two engineers running `terraform apply` overwrite each other's AWS resources, and local laptops don't have `.tfstate` in CI).
@@ -574,7 +574,7 @@ For **every single question**, you get:
 
 ### Q68. What are the biggest cost drivers in this architecture, and what did you do to keep AWS + OpenAI costs low?
 * **Detailed Explanation:** In an AI cloud platform, two cost buckets matter—**monthly AWS baseline** and **per-PR OpenAI token burn**—and this repo actively minimizes both:
-  * **AWS Cost Controls:** `enable_nat_gateway = false` (saves ~\$70/month across 2 AZs), right-sized `2x t3.medium` EKS nodes, single-AZ `db.t3.micro` RDS (`multi_az = false`), single-node `cache.t3.micro` Redis, and commenting out redundant `gateway-lb` in [`gateway.yaml`](../infra/k8s/gateway.yaml) so only one ALB is billed.
+  * **AWS Cost Controls:** `enable_nat_gateway = false` (saves ~\$70/month across 2 AZs), right-sized `3x t3.small` EKS nodes (Free Plan eligible, ~\$46/month), single-AZ `db.t3.micro` RDS (`multi_az = false`), single-node `cache.t3.micro` Redis, and commenting out redundant `gateway-lb` in [`gateway.yaml`](../infra/k8s/gateway.yaml) so only one ALB is billed.
   * **OpenAI Cost Controls:** Chose fast, low-cost **`gpt-4o-mini`** across all 4 agents, skipped irrelevant webhook actions (`labeled`, `assigned`) before queueing, deduplicated identical `head_sha` commits in RDS, and kept `evaluate-job.yaml` at `backoffLimit: 0` so failing RAGAS runs never burn retry tokens.
 * **Lines to Tell the Interviewer:**
   > *"On AWS, we kept staging lean with `t3.micro` RDS and Redis, disabled NAT Gateways to save ~\$70/month, and commented out `gateway-lb` to avoid paying for two load balancers. On AI spend, we used `gpt-4o-mini`, ignored noisy non-code webhook actions, deduplicated commits by `head_sha`, and capped `evaluate-job` retries at zero."*
@@ -583,7 +583,7 @@ For **every single question**, you get:
 * **Detailed Explanation:** Bottlenecks at 100x arrive in a clear sequence—you fix intake protection, external rate limits, queue throughput, and DB connections in order:
   1. **Breaks First — OpenAI Rate Limits (`429`) & Massive Token Bills:** Calling 4 agents unconditionally on huge or lockfile-heavy diffs exhausts OpenAI TPM/RPM quotas first. **Fix:** Pre-filter diffs (skip `package-lock.json`, binaries, docs), split/chunk large diffs with token caps, and add Celery `autoretry_for` exponential backoff + jitter + DLQ.
   2. **Breaks Second — Worker Backlog & Single-Node `cache.t3.micro` Redis:** Two `webhook-worker` Pods can't clear spikes fast enough, and `0.5 GB` non-clustered Redis risks OOM. **Fix:** Add **KEDA** autoscaling on Redis `LLEN webhook` for workers, enable `task_acks_late = True` + `worker_prefetch_multiplier = 1`, configure `maxmemory-policy: noeviction`, and upgrade ElastiCache size/clustering.
-  3. **Breaks Third — Single-AZ `db.t3.micro` RDS & `2x t3.medium` Nodes:** DB connections and fixed EC2 nodes saturate. **Fix:** Upgrade RDS to Multi-AZ (`db.t3.small`+) with `UNIQUE(repo, pr_number, head_sha)`, add **Cluster Autoscaler / Karpenter** (running workers on cheaper Spot instances), and move nodes behind private subnets + NAT Gateways.
+  3. **Breaks Third — Single-AZ `db.t3.micro` RDS & `3x t3.small` Nodes:** DB connections and fixed EC2 nodes saturate. **Fix:** Upgrade RDS to Multi-AZ (`db.t3.small`+) with `UNIQUE(repo, pr_number, head_sha)`, add **Cluster Autoscaler / Karpenter** (running workers on cheaper Spot instances), and move nodes behind private subnets + NAT Gateways.
 * **Lines to Tell the Interviewer:**
   > *"First, OpenAI `429` rate limits and cost would hit—so I'd filter noisy lockfiles/binaries and add Celery exponential-backoff retries with jitter. Second, our `2` workers and `0.5 GB` `cache.t3.micro` Redis would bottleneck—so I'd scale Redis and use KEDA to autoscale workers on queue depth (`LLEN webhook`). Third, `db.t3.micro` connections and 2 EC2 nodes would fill up—so I'd upgrade to Multi-AZ RDS and add Karpenter or Cluster Autoscaler for EC2 capacity."*
 
@@ -686,6 +686,43 @@ For **every single question**, you get:
   * `data "aws_caller_identity" "current"` dynamically queries AWS STS for whichever account is running `terraform apply`, keeping infrastructure templates environment-portable.
 * **Lines to Tell the Interviewer:**
   > *"`data.aws_caller_identity.current.account_id` automatically detects the active AWS account at runtime instead of hardcoding a 12-digit account ID, making our Terraform reusable across separate dev, staging, and production AWS accounts."*
+
+### Q82B. How are the 6 Terraform sections in `infra/terraform/main.tf` actually connected to each other (and what connects outside Terraform)?
+* **Detailed Explanation:** Terraform builds its **dependency graph** automatically from attribute references (`id`, `name`, `arn`, `subnet_ids`) passed between resources in [`infra/terraform/main.tf`](../infra/terraform/main.tf):
+  ```text
+  1. module.vpc
+     ├── vpc_id ──────────────┬──► 2. module.eks (line 81)
+     │                        ├──► 3. aws_security_group.rds (line 153)
+     │                        └──► 3. aws_security_group.elasticache (line 185)
+     ├── public_subnets ──────┬──► 2. module.eks (line 82)
+     │                        ├──► 4. aws_db_subnet_group.main (line 219) ──► postgres (line 236)
+     │                        └──► 4. aws_elasticache_subnet_group.main (line 247) ──► redis (line 260)
+     ├── cidr "10.0.0.0/16" ──────► 3. SG ingress rules (lines 165, 196)  [lets EKS Pods reach DB/Redis]
+     └── public_subnet_tags ──────► ALB Controller discovers public subnets for ALBs (lines 61–64)
+
+  3. Security Groups
+     ├── aws_security_group.rds.id ─────────► 4. aws_db_instance.postgres (line 237)
+     └── aws_security_group.elasticache.id ─► 4. aws_elasticache_cluster.redis (line 261)
+
+  5. IAM Policy (LBC)
+     └── aws_iam_policy.lbc.arn + module.eks node iam_role_name
+         └──► aws_iam_role_policy_attachment.lbc (lines 314–317)  [connects 5 ──► 2]
+
+  6. S3 & 6 ECR Repos (standalone in Terraform)
+     └── Not referenced by other Terraform blocks; connected later by CI/CD & K8s manifests.
+  ```
+  * **Inside Terraform (Creation Order & Wiring):**
+    * **1 → 2 (VPC → EKS):** `vpc_id` and `subnet_ids` ([`main.tf#L81-L82`](../infra/terraform/main.tf#L81-L82)).
+    * **1 → 3 (VPC → Firewalls):** `vpc_id` ([`main.tf#L153`](../infra/terraform/main.tf#L153), [`main.tf#L185`](../infra/terraform/main.tf#L185)) + `cidr_blocks = ["10.0.0.0/16"]` ([`main.tf#L165`](../infra/terraform/main.tf#L165), [`main.tf#L196`](../infra/terraform/main.tf#L196)).
+    * **1 → 4 (VPC Subnets → DB & Redis):** `aws_db_subnet_group.main` ([`main.tf#L219`](../infra/terraform/main.tf#L219)) → `postgres` ([`main.tf#L236`](../infra/terraform/main.tf#L236)), and `aws_elasticache_subnet_group.main` ([`main.tf#L247`](../infra/terraform/main.tf#L247)) → `redis` ([`main.tf#L260`](../infra/terraform/main.tf#L260)).
+    * **3 → 4 (Firewalls → DB & Redis):** `vpc_security_group_ids = [aws_security_group.rds.id]` ([`main.tf#L237`](../infra/terraform/main.tf#L237)) and `security_group_ids = [aws_security_group.elasticache.id]` ([`main.tf#L261`](../infra/terraform/main.tf#L261)).
+    * **5 → 2 (IAM → EKS Nodes):** `aws_iam_role_policy_attachment.lbc` ([`main.tf#L314-L317`](../infra/terraform/main.tf#L314-L317)) attaches `aws_iam_policy.lbc.arn` to `module.eks.eks_managed_node_groups["default"].iam_role_name`.
+  * **Outside Terraform (Runtime / CI Connections):**
+    * **EKS Pods → RDS / Redis:** Allowed by the `10.0.0.0/16` SG rules, wired via [`outputs.tf`](../infra/terraform/outputs.tf) → Infisical (`DATABASE_URL`, `REDIS_URL`) → EKS Secret `app-secrets`.
+    * **GitHub Actions / EKS → ECR (6) & EKS (2):** Connected via `access_entries` ([`main.tf#L91-L103`](../infra/terraform/main.tf#L91-L103)), the `github-actions-ai-reviewer` IAM role, and `infra/k8s/*.yaml` image URLs.
+    * **ALB Controller → VPC (1):** Discovers public subnets via `public_subnet_tags` ([`main.tf#L61-L64`](../infra/terraform/main.tf#L61-L64)) and provisions ALBs using the IAM policy from section 5.
+* **Lines to Tell the Interviewer:**
+  > *"In `main.tf`, Terraform connects all 6 layers through explicit resource references—no manual ID copy-pasting. `module.vpc` feeds `vpc_id` and `public_subnets` into EKS, both Security Groups, and the RDS/Redis subnet groups; the Security Group IDs attach directly to Postgres and Redis while allowing `10.0.0.0/16` ingress; and `aws_iam_role_policy_attachment.lbc` binds the Load Balancer Controller policy to the EKS node role. Then S3 and the 6 ECR repos stand independently in Terraform and connect later through CI/CD, `outputs.tf`, Infisical, and our Kubernetes manifests."*
 
 ---
 
@@ -1224,6 +1261,33 @@ if faithfulness_score < 0.7:
 * **Lines to Tell the Interviewer:**
   > *"`webhook/Dockerfile` copies both `services/webhook/` and root `db/`, so Docker builds run from repo root `.` and `webhook.yml` watches `db/**`. In CI, we build once tagged with the commit `$GITHUB_SHA`, alias `:latest` via `docker tag` without rebuilding, and push both so we get immutable commit traceability plus an updated `:latest` pointer."*
 
+### Q127B. Every service has a `Dockerfile`, but `gateway.yaml` only has one `image:` line—how does AWS know what to build, where to store it in ECR, and how does EKS pull it without a password?
+* **Detailed Explanation:** AWS never reads your `Dockerfile`s directly. Three separate mechanisms connect `Dockerfile` $\rightarrow$ **ECR** $\rightarrow$ **EKS**:
+  ```text
+  1. BUILD & PUSH (GitHub Actions: service-ci.yml)
+     services/gateway/Dockerfile
+        │  docker build -t <ID>.dkr.ecr.us-east-1.amazonaws.com/gateway:$GITHUB_SHA
+        ▼
+     AWS ECR (repo named "gateway", created by main.tf)
+
+  2. POINT EKS AT THAT EXACT ADDRESS (K8s manifest + CI)
+     gateway.yaml line 80: ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com/gateway:latest
+        │  (replaced with real 12-digit ID on apply; later updated to :$GITHUB_SHA by CI)
+        ▼
+     EKS Control Plane schedules Pod onto an EC2 worker node
+
+  3. AUTHENTICATE & PULL (EC2 Worker Node → ECR)
+     kubelet on EC2 node reads the full `image:` URL
+        │  uses the node's IAM Role (auto-attached AmazonEC2ContainerRegistryReadOnly)
+        ▼
+     Pulls layers from private ECR → starts container on port 8000
+  ```
+  1. **Build & Push (`Dockerfile` $\rightarrow$ ECR):** Each thin caller (e.g., [`gateway.yml`](../.github/workflows/gateway.yml#L16-L20)) passes `service: gateway` to [`service-ci.yml`](../.github/workflows/service-ci.yml#L69-L80), which logs Docker into ECR via `amazon-ecr-login@v2`, builds `-f ./services/$SERVICE/Dockerfile .`, and pushes both `:$GITHUB_SHA` and `:latest` into the matching ECR repository created by [`infra/terraform/main.tf`](../infra/terraform/main.tf#L332-L340) (`name = "gateway"`). Same pattern for all 5 services plus `evaluate` in [`evaluate.yml`](../.github/workflows/evaluate.yml#L40-L43).
+  2. **Why one `image:` line is enough to locate it:** [`gateway.yaml`](../infra/k8s/gateway.yaml#L80) encodes a globally unique registry address: `<AWS_ACCOUNT_ID>` (injected via `envsubst` / PowerShell `-replace` on first apply) + `.dkr.ecr.us-east-1.amazonaws.com` (region endpoint) + `/gateway` (exact ECR repo name) + `:latest` (tag). On every subsequent push to `main`, [`service-ci.yml`](../.github/workflows/service-ci.yml#L110-L113) swaps that tag live in EKS with `kubectl set image` (including `extra_deployment` for `webhook-worker` and `learner-worker`).
+  3. **Passwordless Pull (`no imagePullSecrets`):** `terraform-aws-modules/eks/aws` ([`infra/terraform/main.tf`](../infra/terraform/main.tf#L74-L141)) automatically attaches **`AmazonEC2ContainerRegistryReadOnly`** to the `t3.small` EKS worker node IAM role. When a Pod is scheduled onto a node, `kubelet` uses that IAM role to fetch a temporary ECR token automatically, pulls the image layers over HTTPS, and runs the container.
+* **Lines to Tell the Interviewer:**
+  > *"AWS never reads our `Dockerfile`s—GitHub Actions builds each `Dockerfile` once and pushes the compiled image into the matching ECR repo (`gateway`, `webhook`, etc.). Inside `gateway.yaml`, that single `image:` line contains the full address—account ID, region, repo name, and tag—which CI updates live with `kubectl set image`. And EKS doesn't need `imagePullSecrets` or passwords because the EKS worker node IAM role automatically includes `AmazonEC2ContainerRegistryReadOnly`, so `kubelet` authenticates and pulls from private ECR seamlessly."*
+
 ### Q128. How does GitHub Actions authenticate to AWS, log Docker into ECR (`amazon-ecr-login@v2`), and connect `kubectl` to EKS (`update-kubeconfig`) without static AWS keys?
 * **Detailed Explanation:** Because Jobs `build-and-push` and `deploy` each spin up a brand-new empty Ubuntu VM, authentication happens in clean layered steps ([`service-ci.yml`](../.github/workflows/service-ci.yml#L62-L102)):
   1. **Step A — AWS IAM Login via OIDC (`configure-aws-credentials@v4`):** With `permissions: id-token: write`, GitHub mints a short-lived signed OIDC token tied to this repo and branch (`main`). AWS STS exchanges it for temporary credentials under `secrets.AWS_ROLE_ARN` (`github-actions-ai-reviewer`)—zero permanent keys stored in GitHub.
@@ -1288,7 +1352,7 @@ if faithfulness_score < 0.7:
 
 ### Q135. If `hpa.yaml` scales Pods up (`2 -> 6`), do EC2 worker nodes scale automatically too—and how do GitHub YAML files actually execute on EKS?
 * **Detailed Explanation:** Two common EKS misconceptions cleared up cleanly:
-  1. **HPA vs EC2 Node Scaling are Two Independent Layers:** [`hpa.yaml`](../infra/k8s/hpa.yaml) only adds *Pod* replicas (`orchestrator` `2` $\rightarrow$ `6`) onto spare capacity inside your existing 2 `t3.medium` EC2 nodes. Terraform's Auto Scaling Group sets `min_size = 1, desired_size = 2, max_size = 3` at provision time, **but EKS never calls Terraform!** If both EC2 nodes fill up, Pod #7 waits in `Pending` unless you install **Cluster Autoscaler** or **Karpenter** inside EKS to talk directly to AWS ASG/EC2 APIs.
+  1. **HPA vs EC2 Node Scaling are Two Independent Layers:** [`hpa.yaml`](../infra/k8s/hpa.yaml) only adds *Pod* replicas (`orchestrator` `2` $\rightarrow$ `6`) onto spare capacity inside your existing 3 `t3.small` EC2 nodes. Terraform's Auto Scaling Group sets `min_size = 2, desired_size = 3, max_size = 5` at provision time, **but EKS never calls Terraform!** If all 3 EC2 nodes fill up, extra Pods wait in `Pending` unless you install **Cluster Autoscaler** or **Karpenter** inside EKS to talk directly to AWS ASG/EC2 APIs.
   2. **How `infra/k8s/*.yaml` actually reaches EKS:** GitHub is passive storage—EKS doesn't pull YAML from Git automatically. Deployment happens in two phases: initial one-time CLI bootstrap (`aws eks update-kubeconfig` $\rightarrow$ apply `configmap.yaml`, `secret.yaml`, `migration-job.yaml`, Deployments, `ingress.yaml`, `hpa.yaml` in order), followed by continuous GitHub Actions CI/CD pushing images and running `kubectl set image` (`evaluate.yml` applies `evaluate-job.yaml` via `sed` weekly).
 * **Lines to Tell the Interviewer:**
   > *"HPA scales Pods inside existing node headroom, whereas scaling physical EC2 machines requires Cluster Autoscaler or Karpenter—Kubernetes never invokes Terraform itself. Similarly, EKS never pulls YAML from GitHub automatically: we bootstrap manifests in dependency order initially via `kubectl apply`, and GitHub Actions pushes new images + runs `kubectl set image` rolling updates afterward."*
