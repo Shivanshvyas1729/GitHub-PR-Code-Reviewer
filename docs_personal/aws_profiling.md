@@ -29,7 +29,7 @@ A structured, copy-paste-ready reference for managing multiple AWS accounts, pro
 
 Instead of constantly overwriting your default credentials with `aws configure` when switching between projects or client accounts, AWS allows you to save credentials under unique names.
 
-* **Account Isolation:** Keep project credentials separated (e.g., `current_project`, `older_project`, `git_reviewer`).
+* **Account Isolation:** Keep project credentials separated (e.g., `current_project`, `older_project`, `github_code_reviewer`).
 * **Zero Key Re-entry:** Enter IAM keys once; AWS stores them locally in your credentials file.
 * **Instant Switching:** Seamlessly pivot between accounts without modifying project code or environment setups.
 
@@ -40,7 +40,7 @@ Instead of constantly overwriting your default credentials with `aws configure` 
 Run the configure command specifying a `--profile` name:
 
 ```cmd
-aws configure --profile git_reviewer
+aws configure --profile github_code_reviewer
 aws configure --profile older_project
 ```
 
@@ -63,8 +63,8 @@ Default output format [None]: json
 Add the `--profile` flag to any AWS CLI command to execute it under that specific profile without changing terminal state.
 
 ```cmd
-# Check S3 in git_reviewer
-aws s3 ls --profile git_reviewer
+# Check S3 in github_code_reviewer
+aws s3 ls --profile github_code_reviewer
 
 # Check S3 in older project
 aws s3 ls --profile older_project
@@ -78,7 +78,7 @@ Set `AWS_PROFILE` in your terminal session. All subsequent AWS commands in that 
 #### 🪟 Windows Command Prompt (CMD)
 ```cmd
 :: Switch to your profile
-set AWS_PROFILE=git_reviewer
+set AWS_PROFILE=github_code_reviewer
 
 :: Switch to another profile
 set AWS_PROFILE=older_project
@@ -90,7 +90,7 @@ set AWS_PROFILE=
 #### 💻 Windows PowerShell
 ```powershell
 # Switch to your profile
-$env:AWS_PROFILE = "git_reviewer"
+$env:AWS_PROFILE = "github_code_reviewer"
 
 # Switch to another profile
 $env:AWS_PROFILE = "older_project"
@@ -103,7 +103,7 @@ $env:AWS_PROFILE = ""
 #### 🐧 Git Bash / Linux / macOS
 ```bash
 # Switch to your profile
-export AWS_PROFILE="git_reviewer"
+export AWS_PROFILE="github_code_reviewer"
 
 # Switch to another profile
 export AWS_PROFILE="older_project"
@@ -127,7 +127,7 @@ aws configure list-profiles
 **Example Output:**
 ```text
 default
-git_reviewer
+github_code_reviewer
 older_project
 ```
 
@@ -143,7 +143,7 @@ aws configure list
 ```text
       Name                    Value             Type    Location
       ----                    -----             ----    --------
-   profile             git_reviewer              env    ['AWS_PROFILE', 'AWS_DEFAULT_PROFILE']
+   profile             github_code_reviewer              env    ['AWS_PROFILE', 'AWS_DEFAULT_PROFILE']
 access_key     ****************XMPL shared-credentials-file    
 secret_key     ****************KEYX shared-credentials-file    
     region                us-east-1      config-file    ~/.aws/config
@@ -169,7 +169,7 @@ aws sts get-caller-identity
 
 ### 4. Inspect a Specific Profile Directly
 ```cmd
-aws configure list --profile git_reviewer
+aws configure list --profile github_code_reviewer
 ```
 
 ### 5. Check AWS CLI Version
@@ -196,8 +196,8 @@ Here is why this happens and how to fix it:
 
 ### 1. Typo in the Profile Name
 Check your saved profile names using `aws configure list-profiles`.
-* If you saved the profile as `git_reviewer` (with an **i**), but typed `set AWS_PROFILE=get_reviewer` (with an **e**), AWS looks for a profile named `get_reviewer`.
-* Since `get_reviewer` does not exist in your credentials file, AWS assumes you are creating a brand new profile and shows `[None]`.
+* If you saved the profile as `github_code_reviewer` (with underscores), but typed `set AWS_PROFILE=github-code-reviewer` (with hyphens), AWS looks for a profile named `github-code-reviewer`.
+* Since `github-code-reviewer` does not exist in your credentials file, AWS assumes you are creating a brand new profile and shows `[None]`.
 
 **Fix:**
 ```cmd
@@ -205,7 +205,7 @@ Check your saved profile names using `aws configure list-profiles`.
 aws configure list-profiles
 
 :: 2. Set the exact matching name:
-set AWS_PROFILE=git_reviewer
+set AWS_PROFILE=github_code_reviewer
 ```
 
 ### 2. `aws configure` vs `aws configure list`
@@ -218,7 +218,7 @@ aws configure list
 ```
 
 ### 3. You don't need to run `aws configure` after switching
-Once you run `set AWS_PROFILE=git_reviewer`, the switch is **already complete**! You do not need to run `aws configure` again. You can immediately run your AWS commands:
+Once you run `set AWS_PROFILE=github_code_reviewer`, the switch is **already complete**! You do not need to run `aws configure` again. You can immediately run your AWS commands:
 ```cmd
 aws s3 ls
 # or verify with:
@@ -288,7 +288,7 @@ Contains sensitive authentication keys:
 aws_access_key_id = AKIAIOSFODNN7EXAMPLE
 aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
 
-[git_reviewer]
+[github_code_reviewer]
 aws_access_key_id = AKIAIOSFODNN7EXAMPLE2
 aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY2
 
@@ -304,7 +304,7 @@ Contains non-sensitive defaults (region, output formats):
 region = us-east-1
 output = json
 
-[profile git_reviewer]
+[profile github_code_reviewer]
 region = us-east-1
 output = json
 
@@ -360,7 +360,7 @@ For developers running AWS CLI commands within Unix-like environments on Windows
 ### Running AWS Profile Commands in Git Bash:
 ```bash
 # Set active profile for Git Bash session
-export AWS_PROFILE="git_reviewer"
+export AWS_PROFILE="github_code_reviewer"
 
 # View active configuration
 aws configure list

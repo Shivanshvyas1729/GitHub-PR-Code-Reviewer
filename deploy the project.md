@@ -19,6 +19,93 @@ It updates and replaces the older setup guide (`CODE/README.md`) to match the **
 
 ---
 
+## ⚡ Quick-Start Checklist (Do These First → Run Commands → Project Starts)
+
+Use this top-level cheat sheet on every fresh deploy so you don't miss a single setting or repeat past mistakes.
+
+### A. Do These Things First (And Exactly Where to Get Each Value)
+
+| # | Requirement | Where You Get It / Exact Setting | Common Trap to Avoid |
+|---|---|---|---|
+| 1 | **AWS Profile (`github_code_reviewer`)** | AWS Console → **IAM → Users → Security credentials → Access key**, then `aws configure --profile github_code_reviewer` | Always run `$env:AWS_PROFILE = "github_code_reviewer"` in **every** new PowerShell window |
+| 2 | **GitHub OIDC Role (`github-actions-ai-reviewer`)** | AWS Console → **IAM → Roles** (trust `token.actions.githubusercontent.com`) | GitHub may send the immutable `repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:*` `sub` claim (see Section 25 CloudTrail fix) |
+| 3 | **3 GitHub Repo Secrets** | Repo → **Settings → Secrets and variables → Actions**: `AWS_ACCOUNT_ID` (12 digits), `AWS_ROLE_ARN`, `EKS_CLUSTER_NAME` (`ai-code-reviewer`) | Do **NOT** put OpenAI/DB/Redis/GitHub App keys in GitHub Secrets |
+| 4 | **GitHub App (`ai-code-reviewer-project`)** | **Settings → Developer settings → GitHub Apps**: save numeric `GITHUB_APP_ID`, full `.pem` key, and `GITHUB_WEBHOOK_SECRET` | **Permissions & events** is a **separate sidebar page** with its own **Save changes** button — check **`Pull request`** under **Subscribe to events** (NOT just `Pull request review`), and confirm your test repo is added under **Install App** |
+| 5 | **LLM Key + Optional Base URL** | Standard OpenAI (`sk-proj-...`) **OR** custom OpenAI-compatible provider (e.g., `sk-live-...` + `OPENAI_BASE_URL` in [infra/k8s/configmap.yaml](./infra/k8s/configmap.yaml#L7)) | If you set `OPENAI_BASE_URL`, **commit & push** `configmap.yaml` and `evaluate-job.yaml` to `main` so RAGAS `evaluate` gets it too |
+| 6 | **Langfuse Keys & Region** | Langfuse Cloud → `ai-code-reviewer` → **Settings → API Keys** (`pk-lf-...`, `sk-lf-...`) | Match `LANGFUSE_HOST` in [infra/k8s/configmap.yaml](./infra/k8s/configmap.yaml#L6) (`https://us.cloud.langfuse.com` for US, `https://cloud.langfuse.com` for EU) |
+| 7 | **DB Password (`YourStrongPassword123!`)** | You choose it when running `terraform apply -var="db_password=..."` | Avoid `@`, `/`, `:` so `DATABASE_URL` parses without URL-encoding; save the exact value for `DATABASE_URL` and `terraform destroy` |
+| 8 | **All Local Changes Pushed to `main`** | `git status` → confirm `services/**`, `scripts/Dockerfile`, `.github/workflows/evaluate.yml`, `infra/k8s/configmap.yaml`, `infra/k8s/evaluate-job.yaml` are pushed | GitHub Actions **Re-run** always replays the **old** commit — use **Run workflow** after pushing workflow fixes |
+
+### B. Run All These Commands in Order & the Project Starts
+
+```powershell
+# 1. Activate AWS profile & verify 12-digit Account ID
+$env:AWS_PROFILE = "github_code_reviewer"
+$AWS_ACCOUNT_ID = aws sts get-caller-identity --query Account --output text
+echo $AWS_ACCOUNT_ID
+
+# 2. Provision AWS infra (takes 15-25 min) & print RDS/Redis endpoints
+cd infra/terraform
+terraform init
+terraform apply -var="cluster_name=ai-code-reviewer" -var="db_password=YourStrongPassword123!" -var="environment=production"
+terraform output rds_endpoint
+terraform output redis_endpoint
+cd ../..
+
+# 3. Connect kubectl to EKS (verify 3 t3.small nodes are Ready)
+aws eks update-kubeconfig --name ai-code-reviewer --region us-east-1
+kubectl get nodes
+
+# 4. Push 8 runtime secrets from Infisical -> EKS (UTF-8 without BOM for PowerShell 5.1!)
+#    (Add all 8 keys in Infisical `prod` first — see Phase 12 for exact DATABASE_URL & REDIS_URL)
+infisical login
+infisical init
+$envContent = (infisical export --env=prod --format=dotenv) -join "`n"
+[System.IO.File]::WriteAllText("$PWD\.env", $envContent, (New-Object System.Text.UTF8Encoding($false)))
+kubectl create secret generic app-secrets --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
+kubectl get secret app-secrets   # Expected: DATA = 8
+
+# 5. Apply ConfigMap + run DB migration Job
+kubectl apply -f infra/k8s/configmap.yaml
+(Get-Content infra/k8s/migration-job.yaml) -replace '\$\{AWS_ACCOUNT_ID\}', $AWS_ACCOUNT_ID | kubectl apply -f -
+kubectl wait --for=condition=complete job/db-migrate --timeout=120s
+kubectl delete job db-migrate --ignore-not-found
+
+# 6. Deploy all 5 API services, 2 Celery workers & HPA
+"gateway.yaml","webhook.yaml","webhook-worker.yaml","orchestrator.yaml","reviewer.yaml","learner.yaml","learner-worker.yaml" | ForEach-Object {
+  (Get-Content "infra/k8s/$_") -replace '\$\{AWS_ACCOUNT_ID\}', $AWS_ACCOUNT_ID | kubectl apply -f -
+}
+kubectl apply -f infra/k8s/hpa.yaml
+
+# 7. (If using 3x t3.small — 11 pods/node = 33 max — leave room for Grafana & evaluate!)
+kubectl patch hpa orchestrator-hpa --type=merge -p '{"spec":{"minReplicas":1}}'
+kubectl scale deployment gateway webhook webhook-worker orchestrator reviewer learner --replicas=1
+
+# 8. Install AWS Load Balancer Controller & create single public ALB Ingress
+$VPC_ID = aws eks describe-cluster --name ai-code-reviewer --region us-east-1 --query "cluster.resourcesVpcConfig.vpcId" --output text
+helm repo add eks https://aws.github.io/eks-charts
+helm repo update
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller `
+  -n kube-system --set clusterName=ai-code-reviewer --set serviceAccount.create=true `
+  --set region=us-east-1 --set vpcId=$VPC_ID
+kubectl rollout status deployment/aws-load-balancer-controller -n kube-system --timeout=120s
+kubectl apply -f infra/k8s/ingress.yaml
+
+# 9. Print your REAL public ALB address (do NOT copy literal "<ALB_ADDRESS>"!) & test /health
+$ALB = kubectl get ingress gateway-ingress -o jsonpath="{.status.loadBalancer.ingress[0].hostname}"
+echo "Webhook URL: http://$ALB/webhook/github"
+Invoke-RestMethod -Uri "http://$ALB/health"   # Expected: status : ok
+```
+
+**Final 2 clicks in GitHub to go live:**
+1. **GitHub App → General → Webhook URL:** paste the printed **`http://<ALB>/webhook/github`** *(MUST be `http://`, **NOT** `https://`!)* → **Save changes**.
+2. **GitHub App → Permissions & events → Subscribe to events:** confirm **`Pull request`** is checked → **Save changes**.
+3. Open a fresh PR in a repo where the app is installed → inline comments appear in 30–60s!
+
+*(Tip: if you updated `app-secrets` **after** pods were already running, run `kubectl rollout restart deployment` so running pods reload the new values.)*
+
+---
+
 ## Progress Tracker
 
 | Phase | Description | Status |
@@ -252,7 +339,7 @@ infisical --version
 *(See [docs_personal/aws_profiling.md](./docs_personal/aws_profiling.md) for the full profile cheat sheet.)*
 
 ```powershell
-aws configure --profile git_reviewer
+aws configure --profile github_code_reviewer
 ```
 Answer the 4 prompts:
 ```text
@@ -263,10 +350,10 @@ Default output format [None]: json
 ```
 Activate the profile in this PowerShell window and verify:
 ```powershell
-$env:AWS_PROFILE = "git_reviewer"
+$env:AWS_PROFILE = "github_code_reviewer"
 aws sts get-caller-identity
 ```
-* **Replace:** Change `"git_reviewer"` if you pick a different profile name. *(Remember: set `$env:AWS_PROFILE = "git_reviewer"` in every new PowerShell session before running `aws`, `terraform`, or `kubectl`.)*
+* **Replace:** Change `"github_code_reviewer"` if you pick a different profile name. *(Remember: set `$env:AWS_PROFILE = "github_code_reviewer"` in every new PowerShell session before running `aws`, `terraform`, or `kubectl`.)*
 * **Save:** Copy the **exact 12-digit `"Account"`** number $\rightarrow$ save as **`<AWS_ACCOUNT_ID>`** (always 12 digits!).
 * **Expected Output:**
   ```json
@@ -293,13 +380,14 @@ Allows GitHub Actions to deploy to ECR & EKS **without storing permanent AWS key
 5. Click **Next** / **Add condition** *(check Trust Policy condition after creation if the wizard skips it)*:
    * Operator: **`StringLike`**
    * Key: **`token.actions.githubusercontent.com:sub`**
-   * Value: **`repo:Shivanshvyas1729/GitHub-PR-Code-Reviewer:*`** *(CRITICAL: must match your exact `git remote -v` repo name!)*
+   * Value: **`repo:Shivanshvyas1729/GitHub-PR-Code-Reviewer:*`** *(CRITICAL: must match your exact `git remote -v` repo name — and if GitHub sends its newer immutable ID format `repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:ref:refs/heads/main`, include that too; see the exact CloudTrail check & fix in [Troubleshooting](#25-troubleshooting)!)*
 6. Permissions: attach **`AdministratorAccess`**.
 7. Role name (**MUST match [infra/terraform/main.tf L93](./infra/terraform/main.tf#L93) exactly**): **`github-actions-ai-reviewer`**
 8. Click **Create role**, then open it and copy the **ARN**.
 * **Save:** Copy the ARN $\rightarrow$ save as **`<AWS_ROLE_ARN>`**:
   `arn:aws:iam::<AWS_ACCOUNT_ID>:role/github-actions-ai-reviewer`
-* **Expected Result:** Role exists with **Trust relationships** showing `token.actions.githubusercontent.com` and condition `repo:Shivanshvyas1729/GitHub-PR-Code-Reviewer:*`.
+* **Expected Result:** Role exists with **Trust relationships** showing `token.actions.githubusercontent.com` and condition matching your repo (`aud = sts.amazonaws.com`).
+* **Cost & Teardown Note:** This role and the OIDC provider are created **outside Terraform**, cost **\$0/month**, and are **not deleted** by `terraform destroy` — so you only set them up once per AWS account.
 
 ---
 
@@ -336,12 +424,16 @@ Your GitHub App lets `orchestrator` download PR diffs and lets `reviewer` post i
    * **Contents:** `Read-only`
    * **Pull requests:** `Read and write`
    * Leave all others as `No access`.
-4. **Subscribe to events:** Check **`Pull request`**.
+4. **Subscribe to events (`Permissions & events` page — separate Save button!):**
+   * Click **`Permissions & events`** in the left sidebar *(saving `General` does **NOT** save events!)*.
+   * Check **`Pull request`** *(do NOT confuse with `Pull request review` or `Pull request review comment`)*.
+   * Click the green **`Save changes`** button at the bottom of that page.
 5. **Where can this GitHub App be installed?** Select **Any account** (or **Only on this account**).
 6. Click **Create GitHub App**.
 7. **Save `GITHUB_APP_ID`:** Copy the numeric **App ID** near the top (6–7 digits).
 8. **Save `GITHUB_APP_PRIVATE_KEY`:** Scroll to **Private keys** $\rightarrow$ **Generate a private key** $\rightarrow$ a `.pem` file downloads. Open it in Notepad and keep the **entire file verbatim**, including **`-----BEGIN RSA PRIVATE KEY-----`**, all ~27 middle lines, and **`-----END RSA PRIVATE KEY-----`**.
 9. **Install App:** Left sidebar $\rightarrow$ **Install App** $\rightarrow$ **Install** on your account $\rightarrow$ **Only select repositories** $\rightarrow$ pick the test repository you want reviewed (you can add more repos later).
+   * *(Later check `https://github.com/settings/installations/<INSTALLATION_ID>` anytime to verify your repo is listed and no yellow "Accept new permissions" banner is pending.)*
 
 ---
 
@@ -368,7 +460,7 @@ Langfuse is already wired into [services/orchestrator/graph.py](./services/orche
 
 ## 12. Phase 8 — Provision AWS Infrastructure with Terraform
 
-*(Make sure `$env:AWS_PROFILE = "git_reviewer"` is active in this PowerShell window.)*
+*(Make sure `$env:AWS_PROFILE = "github_code_reviewer"` is active in this PowerShell window.)*
 
 ### 8.1 Navigate to `infra/terraform` and Initialize
 ```powershell
@@ -503,7 +595,7 @@ kubectl get nodes
     ip-10-0-1-yyy.ec2.internal    Ready    <none>   5m    v1.32.x
     ```
 * If `NotReady`, wait 2–3 minutes and run `kubectl get nodes` again.
-* If you see `no server found` or `connection refused`, check `$env:AWS_PROFILE = "git_reviewer"` and run `aws sts get-caller-identity` before continuing.
+* If you see `no server found` or `connection refused`, check `$env:AWS_PROFILE = "github_code_reviewer"` and run `aws sts get-caller-identity` before continuing.
 
 ---
 
@@ -647,10 +739,12 @@ kubectl get secret app-secrets
 
 ## 17. Phase 13 — Apply Kubernetes Manifests & ALB Controller
 
-### 17.1 Verify `LANGFUSE_HOST` & Apply `configmap.yaml`
-Open [infra/k8s/configmap.yaml](./infra/k8s/configmap.yaml#L6) and confirm line 6 matches your Langfuse region from Phase 1.4:
-* US: `LANGFUSE_HOST: "https://us.cloud.langfuse.com"`
-* EU: `LANGFUSE_HOST: "https://cloud.langfuse.com"`
+### 17.1 Verify `LANGFUSE_HOST` & `OPENAI_BASE_URL`, Then Apply `configmap.yaml`
+Open [infra/k8s/configmap.yaml](./infra/k8s/configmap.yaml) and confirm:
+* `LANGFUSE_HOST` (line 6) matches your Langfuse region from Phase 1.4:
+  * US: `LANGFUSE_HOST: "https://us.cloud.langfuse.com"`
+  * EU: `LANGFUSE_HOST: "https://cloud.langfuse.com"`
+* `OPENAI_BASE_URL` (line 7): if you use a custom OpenAI-compatible provider (e.g., `https://aicredits.in/v1` with an `sk-live-...` key), keep it here **AND commit/push both `infra/k8s/configmap.yaml` and `infra/k8s/evaluate-job.yaml` to `main`** so GitHub Actions `evaluate` hits your custom provider instead of `api.openai.com`! *(If you use standard OpenAI `sk-proj-...`, remove `OPENAI_BASE_URL` from both files.)*
 
 Apply it:
 ```powershell
@@ -693,16 +787,35 @@ kubectl apply -f infra/k8s/hpa.yaml
 
 ### 17.4 Install AWS Load Balancer Controller & Apply Ingress
 ```powershell
+$VPC_ID = aws eks describe-cluster --name ai-code-reviewer --region us-east-1 --query "cluster.resourcesVpcConfig.vpcId" --output text
 helm repo add eks https://aws.github.io/eks-charts
 helm repo update
-helm install aws-load-balancer-controller eks/aws-load-balancer-controller -n kube-system --set clusterName=ai-code-reviewer --set serviceAccount.create=true
-kubectl get pods -n kube-system
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller `
+  -n kube-system `
+  --set clusterName=ai-code-reviewer `
+  --set serviceAccount.create=true `
+  --set region=us-east-1 `
+  --set vpcId=$VPC_ID
+kubectl rollout status deployment/aws-load-balancer-controller -n kube-system --timeout=120s
 kubectl apply -f infra/k8s/ingress.yaml
 ```
 * **Expected Output:**
   * `helm install`: `STATUS: deployed`
-  * `kubectl get pods -n kube-system`: shows `aws-load-balancer-controller-...   1/1   Running`
+  * `kubectl rollout status`: `deployment "aws-load-balancer-controller" successfully rolled out`
   * `kubectl apply -f infra/k8s/ingress.yaml`: `ingress.networking.k8s.io/gateway-ingress created`
+
+> **Important `t3.small` Pod Limit Warning (`MAX_PODS = 11` per node):**
+> On **`3x t3.small`** nodes, your cluster has **`33` total pod slots** (including `kube-system` DaemonSets!). If you plan to install **Prometheus + Grafana + run `evaluate`**, free pod slots right now (costs \$0 extra and also lets `orchestrator-hpa` visibly scale from `1 → 2+` in demos):
+> ```powershell
+> kubectl delete job db-migrate --ignore-not-found
+> kubectl patch hpa orchestrator-hpa --type=merge -p '{"spec":{"minReplicas":1}}'
+> kubectl scale deployment gateway webhook webhook-worker orchestrator reviewer learner --replicas=1
+> ```
+> Check slot usage anytime:
+> ```powershell
+> kubectl get nodes -o custom-columns="NAME:.metadata.name,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,MAX_PODS:.status.allocatable.pods"
+> kubectl get pods -A --field-selector=status.phase=Pending
+> ```
 
 ### 17.5 Verify All 13 App/Worker Pods & Get Your Public ALB URL
 ```powershell
@@ -730,16 +843,18 @@ kubectl get ingress gateway-ingress
 ### *(Optional Checkpoint)* Confirm Phase 13 Worked Before Moving On
 Run these checks before Phase 14 — if anything fails here, fix it now so you know the break is in Kubernetes/Secrets (not CI/CD):
 ```powershell
-# 1. Secret has all 8 keys
+# 1. Secret has all 8 keys (if you created/updated app-secrets AFTER pods started, restart pods!)
 kubectl get secret app-secrets
 
 # 2. All 5 internal ClusterIP Services exist
 kubectl get svc
 
-# 3. Public ALB health endpoint returns { "status": "ok" }
-Invoke-RestMethod -Uri "http://<ALB_ADDRESS>/health"
+# 3. Capture REAL ALB hostname (never run literal "<ALB_ADDRESS>"!) & test /health
+$ALB = kubectl get ingress gateway-ingress -o jsonpath="{.status.loadBalancer.ingress[0].hostname}"
+echo "ALB: $ALB"
+Invoke-RestMethod -Uri "http://$ALB/health"
 ```
-* **Expected Output:** `DATA = 8`, all 5 services (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`) listed, and `status : ok`. *(If `Invoke-RestMethod` times out, wait 2 minutes for ALB target health checks to turn healthy, or inspect `kubectl describe ingress gateway-ingress`.)*
+* **Expected Output:** `DATA = 8`, all 5 services (`gateway`, `webhook`, `orchestrator`, `reviewer`, `learner`) listed, and `status : ok`. *(If `Invoke-RestMethod` fails with `Invalid URI`, check that `$ALB` isn't empty; if it times out, wait 2 minutes for ALB target health checks to turn healthy, or inspect `kubectl describe ingress gateway-ingress`.)*
 
 ---
 
@@ -800,41 +915,47 @@ aws eks describe-addon --cluster-name ai-code-reviewer --addon-name aws-ebs-csi-
 ```
 * **Expected Output:** Final command prints **`ACTIVE`** (wait 1–2 mins and re-run if it shows `CREATING`).
 
-### 19.3 Install Prometheus & Apply Scrape Config
+### 19.3 Install Prometheus (Auto-Scrapes `/metrics` via Pod Annotations)
+On `t3.small` nodes, **disable unused Alertmanager and Pushgateway** to save 2–3 critical pod slots! *(You do **NOT** need to create a separate `prometheus-config` ConfigMap — the Helm chart ignores it and automatically scrapes all 5 services via their `prometheus.io/scrape: "true"` annotations.)*
 ```powershell
 helm install prometheus prometheus-community/prometheus `
   --namespace monitoring --create-namespace `
   --set server.persistentVolume.size=8Gi `
   --set server.persistentVolume.storageClass=gp2 `
-  --set alertmanager.persistence.storageClass=gp2
+  --set alertmanager.enabled=false `
+  --set prometheus-pushgateway.enabled=false
 
-kubectl create configmap prometheus-config --from-file=prometheus.yml="monitoring/prometheus.yml" -n monitoring --dry-run=client -o yaml | kubectl apply -f -
 kubectl get pods -n monitoring
 ```
-* **Expected Output:** Prometheus pods show `Running` in namespace `monitoring`.
+* **Expected Output:** Prometheus server, `kube-state-metrics`, and `node-exporter` pods show `Running` in namespace `monitoring` (wait 1–2 mins if PVCs are `Pending` while `aws-ebs-csi-driver` finishes becoming `ACTIVE`).
 
-### 19.4 Install Grafana & Retrieve Admin Password + URL
+### 19.4 Install Grafana & Open Dashboard (Free Local Port-Forward!)
+> **AWS Account Gotcha (`OperationNotPermitted`):** Some new AWS accounts allow only **1** Load Balancer (already used by `gateway-ingress`). Creating a second NLB for Grafana can fail with `This AWS account currently does not support creating load balancers`. Using **`ClusterIP` + `kubectl port-forward`** avoids that error completely **and saves ~\$18/mo**!
+
 ```powershell
 helm install grafana grafana/grafana `
   --namespace monitoring `
   --set persistence.enabled=true `
   --set persistence.size=5Gi `
   --set persistence.storageClassName=gp2 `
-  --set service.type=LoadBalancer `
-  --set "service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-type=external" `
-  --set "service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-nlb-target-type=ip" `
-  --set "service.annotations.service\.beta\.kubernetes\.io/aws-load-balancer-scheme=internet-facing"
+  --set service.type=ClusterIP
 
 # Decode Grafana admin password in PowerShell:
 $b64 = kubectl get secret --namespace monitoring grafana -o jsonpath="{.data.admin-password}"
 [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($b64))
 
-# Get Grafana public URL (wait 2-3 mins if <pending>):
-kubectl get svc grafana -n monitoring
+# Confirm Grafana pod is 1/1 Running (not Pending!):
+kubectl get pods -n monitoring -l app.kubernetes.io/name=grafana
+
+# Forward port 3001 (use 3001 if port 3000 is already busy on Windows!)
+kubectl port-forward -n monitoring svc/grafana 3001:80
 ```
-* **Save:** Save the printed password (username is `admin`) and open `http://<GRAFANA_EXTERNAL_IP>` in your browser.
-* **Add Data Source:** Configuration (gear icon) $\rightarrow$ **Data sources** $\rightarrow$ **Add** $\rightarrow$ **Prometheus** $\rightarrow$ URL: **`http://prometheus-server.monitoring.svc.cluster.local`** $\rightarrow$ **Save & Test** (expected: green `"Data source is working"`).
-* **Import Dashboard:** **`+`** $\rightarrow$ **Import** $\rightarrow$ **Upload JSON file** $\rightarrow$ select [monitoring/grafana-dashboard.json](./monitoring/grafana-dashboard.json) $\rightarrow$ select Prometheus data source $\rightarrow$ **Import**.
+* **Open in browser:** **`http://localhost:3001`** *(match the exact local port you forwarded — NOT `localhost:3000` if you forwarded `3001`! Keep the PowerShell window open.)*
+* **Log in:** Username **`admin`** + the password printed above.
+* **Dashboards starts empty — do these 2 one-time clicks:**
+  1. Left sidebar $\rightarrow$ **Connections** $\rightarrow$ **Data sources** $\rightarrow$ **Add data source** $\rightarrow$ **Prometheus** $\rightarrow$ URL: **`http://prometheus-server.monitoring.svc.cluster.local`** $\rightarrow$ **Save & test** *(expected: green `Successfully queried the Prometheus API.`)*.
+  2. Left sidebar $\rightarrow$ **Dashboards** $\rightarrow$ **New ▾** $\rightarrow$ **Import** $\rightarrow$ **Upload dashboard JSON file** $\rightarrow$ select [monitoring/grafana-dashboard.json](./monitoring/grafana-dashboard.json) $\rightarrow$ pick your Prometheus data source (`DS_PROMETHEUS`) $\rightarrow$ **Import**.
+* *(If you already installed Grafana with `service.type=LoadBalancer` and hit `FailedDeployModel`, switch it without reinstalling: `kubectl patch svc grafana -n monitoring -p '{"spec":{"type":"ClusterIP"}}'`.)*
 
 ---
 
@@ -850,53 +971,92 @@ kubectl logs -l app=orchestrator --tail=50 | Select-String -Pattern "langfuse|40
 
 ## 21. Phase 17 — Update GitHub App Webhook URL
 
-1. GitHub $\rightarrow$ Profile $\rightarrow$ **Settings** $\rightarrow$ **Developer settings** $\rightarrow$ **GitHub Apps** $\rightarrow$ **Edit** your app.
-2. Replace `https://placeholder.com` with:
-   ```text
-   http://<ALB_ADDRESS>/webhook/github
+1. Print your exact live ALB URL:
+   ```powershell
+   $ALB = kubectl get ingress gateway-ingress -o jsonpath="{.status.loadBalancer.ingress[0].hostname}"
+   echo "http://$ALB/webhook/github"
    ```
-   *(Uses HTTP port `80` matching [infra/k8s/ingress.yaml](./infra/k8s/ingress.yaml). For HTTPS port `443` later, provision an AWS ACM certificate and add `certificate-arn` + `ssl-redirect: '443'` annotations.)*
-3. Confirm **Webhook secret** matches `GITHUB_WEBHOOK_SECRET` stored in Infisical $\rightarrow$ **Save changes**.
+2. GitHub $\rightarrow$ Profile $\rightarrow$ **Settings** $\rightarrow$ **Developer settings** $\rightarrow$ **GitHub Apps** $\rightarrow$ **Edit** your app (`ai-code-reviewer-project`).
+3. On **General**, replace `https://placeholder.com` with **`http://<ALB>/webhook/github`** *(**MUST be `http://`, NOT `https://`!** [infra/k8s/ingress.yaml](./infra/k8s/ingress.yaml#L42) only listens on HTTP port `80` — `https://` causes `failed to connect to host`! For HTTPS port `443` later, add an ACM cert + `ssl-redirect: '443'` annotations.)*
+4. Confirm **Webhook secret** matches `GITHUB_WEBHOOK_SECRET` stored in Infisical $\rightarrow$ **Save changes**.
+5. **Do NOT forget:** click **`Permissions & events`** in the left sidebar $\rightarrow$ confirm **`Pull request`** is checked under **Subscribe to events** $\rightarrow$ click **`Save changes`** on that page too!
+6. **Checking deliveries:** Old failed deliveries (e.g., `failed to connect to host` with `"events": []`) **stay frozen forever** in history. Always inspect the **newest timestamp** at the top of **Advanced $\rightarrow$ Recent Deliveries** (a redelivery shows `Response 200` in `< 0.2s` if URL + secret are right!).
 
 ---
 
 ## 22. Phase 18 — End-to-End Pull Request Test
 
-1. Make sure your GitHub App is installed on a test repository you own.
-2. On GitHub in that test repo:
-   * Create branch **`test-ai-review`**.
-   * Add file **`test_code.py`**:
-     ```python
-     def calculate(a, b):
-         password = "admin123"
-         result = eval(a + b)
-         return result
-     ```
-   * Commit to `test-ai-review` $\rightarrow$ open a **Pull Request**.
-3. Wait **30–60 seconds**.
+1. Make sure your GitHub App is installed on a test repository you own (**Install App** tab).
+2. Create a **fresh branch** from `main` (e.g., `test-ai-review` — avoid piling new files onto an old failing PR!).
+3. Add a **single file** `test4.py` (~17 lines with clear issues in the middle lines) and open a **Pull Request**:
+   ```python
+   import os
+   import sqlite3
+
+
+   def get_user_data(user_id, unused_flag):
+       db_password = "SuperSecretPassword123!"
+       conn = sqlite3.connect("users.db")
+       cursor = conn.cursor()
+
+       query = "SELECT * FROM users WHERE id = " + str(user_id)
+       cursor.execute(query)
+
+       raw_input = "1 + 1"
+       calculated = eval(raw_input)
+
+       x = calculated
+       return x
+   ```
+4. Wait **30–60 seconds**.
 * **Expected Result:**
-  * PR **Files changed** tab shows inline comments from your bot flagging the hardcoded password and dangerous `eval()`.
-  * Merging the PR triggers `learner-worker` $\rightarrow$ `learner` to upsert `warning`/`error` findings into PostgreSQL `patterns`.
+  * PR **Files changed** tab shows inline comments directly on the offending lines (and summary is deduplicated — [services/orchestrator/graph.py](./services/orchestrator/graph.py) annotates `[L<num>]` line numbers and [services/reviewer/main.py](./services/reviewer/main.py) validates every line against the real PR diff so 1 bad line never wipes out the rest!).
+  * **Merge the PR** to trigger `learner-worker` $\rightarrow$ `learner` to upsert lowercase `warning`/`error` findings into PostgreSQL `patterns` *(note: findings labeled `"high"` or `"info"` are skipped by [services/learner/main.py](./services/learner/main.py#L29))*.
+  * **Verify what `learner` learned (via stdin — avoids PowerShell quote bugs!):**
+    ```powershell
+    @'
+    import asyncio, os
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+    async def main():
+        e = create_async_engine(os.environ['DATABASE_URL'])
+        async with e.connect() as c:
+            sql = "SELECT repo_full_name, agent, frequency, pattern_text FROM patterns ORDER BY frequency DESC, updated_at DESC LIMIT 20"
+            rows = (await c.execute(text(sql))).fetchall()
+            print(f"Total shown: {len(rows)}")
+            for r in rows:
+                print(f"[{r.repo_full_name}] ({r.agent}, freq={r.frequency}) {r.pattern_text}")
+        await e.dispose()
+    asyncio.run(main())
+    '@ | kubectl exec -i deployment/learner -- python -
+    ```
   * **Check logs if nothing appears:**
     ```powershell
     kubectl logs -l app=gateway --tail=30
-    kubectl logs -l app=orchestrator --tail=30
+    kubectl logs -l app=webhook-worker --tail=30
+    kubectl logs -l app=orchestrator --tail=50
     kubectl logs -l app=reviewer --tail=30
+    kubectl logs -l app=learner-worker --tail=20
+    kubectl logs -l app=learner --tail=20
     ```
+    *(Watch out for silent traps: `webhook-worker` doesn't call `raise_for_status()` on `orchestrator`, and `orchestrator` catches errors when calling `reviewer` — always inspect downstream logs too!)*
 
 ---
 
 ## 23. Phase 19 — Accessing Dashboards, Logs & Weekly RAGAS Evaluation
 
 ### Weekly / On-Demand RAGAS Evaluation ([.github/workflows/evaluate.yml](./.github/workflows/evaluate.yml))
-* Runs automatically **every Monday at 09:00 UTC** (`cron: "0 9 * * 1"`), or manually via **GitHub $\rightarrow$ Actions $\rightarrow$ Evaluate $\rightarrow$ Run workflow**.
-* Builds [scripts/Dockerfile](./scripts/Dockerfile) $\rightarrow$ pushes to ECR `evaluate:latest` $\rightarrow$ substitutes `IMAGE_PLACEHOLDER` in [infra/k8s/evaluate-job.yaml](./infra/k8s/evaluate-job.yaml) via `sed` $\rightarrow$ grades the latest 50 findings (`faithfulness` + `answer_relevancy`) $\rightarrow$ fails CI (`exit 1`) if mean `faithfulness < 0.7`.
-* **Expected Output (in `Print logs` step):** `Mean faithfulness: 0.xx` (or `[INFO] No findings found, skipping evaluation.` on a brand-new DB).
+* Runs automatically **every Monday at 09:00 UTC** (`cron: "0 9 * * 1"`), or manually via **GitHub $\rightarrow$ Actions $\rightarrow$ Evaluate $\rightarrow$ `Run workflow`** on `main`.
+  > **Important:** After pushing any fix to `evaluate.yml` or `scripts/Dockerfile`, **NEVER click `Re-run jobs`** on an old run — GitHub replays the old commit snapshot! Always trigger a **new** run with **`Run workflow`**.
+* Uses pinned `"datasets<3.0.0" "pyarrow<18.0.0"` in [scripts/Dockerfile](./scripts/Dockerfile#L3) (compatible with `ragas==0.1.21` / `numpy 1.26.4`) and a 5s polling loop in [evaluate.yml](./.github/workflows/evaluate.yml#L57-L72) (exits immediately on `succeeded` or `failed`).
+* If you use a **custom `OPENAI_BASE_URL`** (e.g., `sk-live-...`), confirm `infra/k8s/evaluate-job.yaml` and `infra/k8s/configmap.yaml` are **pushed to `main`** and `app-config` inside EKS has `OPENAI_BASE_URL` — otherwise `evaluate` sends your key to `api.openai.com` and gets `401 invalid_api_key`! *(Also note: `answer_relevancy` calls `/embeddings`; `faithfulness` only needs chat completions.)*
+* Grades the latest 50 findings (`faithfulness` + `answer_relevancy`) and exits `1` if `faithfulness < 0.7`. *(Note: if all calls fail and return `nan`, Python's `nan < 0.7` evaluates to `False`, so always check the actual printed score!)*
+* **Expected Output (in `Print logs` step):** `Mean Faithfulness: 0.xx` (or `[INFO] No findings found, skipping evaluation.` on a brand-new DB).
 
 ### Dashboards & Live Logs
-* **Grafana:** `kubectl get svc -n monitoring grafana` $\rightarrow$ open `http://<EXTERNAL-IP>` (`admin` / decoded password).
+* **Grafana (port-forward):** `kubectl port-forward -n monitoring svc/grafana 3001:80` $\rightarrow$ open **`http://localhost:3001`** (`admin` / decoded password).
 * **Prometheus (port-forward):** `kubectl port-forward -n monitoring svc/prometheus-server 9090:80` $\rightarrow$ open `http://localhost:9090` (try query `up` or `http_requests_total`).
-* **Langfuse:** https://us.cloud.langfuse.com (or `cloud.langfuse.com`).
+* **Langfuse (Cloud dashboard, NOT on EKS):** https://us.cloud.langfuse.com (US) or https://cloud.langfuse.com (EU).
 * **Live Pod Logs:** `kubectl logs -l app=gateway -f` (swap `gateway` for `webhook`, `webhook-worker`, `orchestrator`, `reviewer`, `learner`, `learner-worker`).
 
 ---
@@ -904,24 +1064,58 @@ kubectl logs -l app=orchestrator --tail=50 | Select-String -Pattern "langfuse|40
 ## 24. How to Check If Everything Is Healthy
 
 ```powershell
-# 1. All 13 Pods Running (1/1)
+# 1. All app Pods Running (1/1) & zero Pending across ALL namespaces
 kubectl get pods
+kubectl get pods -A --field-selector=status.phase=Pending
 
 # 2. All 5 internal ClusterIP Services exist
 kubectl get svc
 
-# 3. Gateway health check (run port-forward in window 1, Invoke-RestMethod in window 2)
-kubectl port-forward svc/gateway 8000:8000
-Invoke-RestMethod -Uri http://localhost:8000/health
+# 3. Public ALB health check (prints real URL — never pass literal "<ALB_ADDRESS>")
+$ALB = kubectl get ingress gateway-ingress -o jsonpath="{.status.loadBalancer.ingress[0].hostname}"
+Invoke-RestMethod -Uri "http://$ALB/health"
 
-# 4. Verify RDS connection from webhook pod
-kubectl exec deployment/webhook -- python -c "import asyncio, os; from sqlalchemy.ext.asyncio import create_async_engine; async def main(): e = create_async_engine(os.environ['DATABASE_URL']); async with e.connect(): print('DB OK'); asyncio.run(main())"
+# 4. Verify RDS connection from webhook pod (stdin avoids PowerShell quote errors!)
+@'
+import asyncio, os
+from sqlalchemy.ext.asyncio import create_async_engine
+async def main():
+    e = create_async_engine(os.environ['DATABASE_URL'])
+    async with e.connect():
+        print('DB OK')
+    await e.dispose()
+asyncio.run(main())
+'@ | kubectl exec -i deployment/webhook -- python -
 ```
-* **Expected Output:** `13` Pods `Running`, `status : ok`, and `DB OK`.
+* **Expected Output:** All pods `1/1 Running`, `0` Pending, `status : ok`, and `DB OK`.
 
 ---
 
-## 25. Troubleshooting
+## 25. Troubleshooting & Mistakes We Actually Hit (Never Repeat These)
+
+### Exact Mistakes & Root-Cause Breakdown
+
+| # | Mistake / Error Seen | Why It Happened | Exact Fix (And How to Check) |
+|---|---|---|---|
+| **1** | **GitHub delivery `failed to connect to host`** | Wrong Webhook URL (`placeholder.com`, old deleted ALB, or **`https://`** instead of **`http://`** — `ingress.yaml` only listens on HTTP port `80`). | Run `$ALB = kubectl get ingress gateway-ingress -o jsonpath="{.status.loadBalancer.ingress[0].hostname}"` and set **`http://$ALB/webhook/github`**. |
+| **2** | **`Invoke-RestMethod : Invalid URI: The hostname could not be parsed`** | Ran `"http://<ALB_ADDRESS>/health"` literally instead of substituting the real hostname. | Store `$ALB` first and call `Invoke-RestMethod -Uri "http://$ALB/health"`. |
+| **3** | **Old delivery still showed failure / `"events": []`** | Old GitHub deliveries are **frozen historical snapshots**; fixing settings doesn't rewrite them. | Check the **newest timestamp** at the top of **Recent Deliveries** after triggering a new PR event or clicking **Redeliver**. |
+| **4** | **Redelivery returned `200`, but new PRs never appeared in Deliveries** | Payload had **`"events": []`** — `Permissions & events` is a **separate sidebar page with its own Save button**. | Go to **Permissions & events → Subscribe to events → check `Pull request` → Save changes** (and check `settings/installations/<ID>` for pending approval banners). |
+| **5** | **Updated `app-secrets` didn't take effect** | Running pods don't reload Kubernetes Secrets automatically (e.g., `gateway` was 19m old while `app-secrets` was 1s old). | Run `kubectl rollout restart deployment` after any secret update/creation. |
+| **6** | **PowerShell `>` broke `kubectl create secret --from-env-file=.env`** | Windows PowerShell 5.1 `>` writes **UTF-16 LE with BOM**, not UTF-8. | Use `[System.IO.File]::WriteAllText("$PWD\.env", $envContent, (New-Object System.Text.UTF8Encoding($false)))`. |
+| **7** | **PR posted summary only — no inline comments** | GitHub `/pulls/{n}/reviews` is **all-or-nothing `422`**: 1 miscounted line (e.g., `eval()` on line `4` instead of `3`) caused `reviewer` to drop *all* inline comments. | Already fixed in [graph.py](./services/orchestrator/graph.py) (`[L<num>]` diff annotation + dedup fix) & [reviewer/main.py](./services/reviewer/main.py) (per-line validation against real PR diff). Always push fixes and test in a **fresh branch**. |
+| **8** | **PowerShell `python -c $py` threw `SyntaxError: unterminated string literal`** | Windows PowerShell 5.1 mangles triple quotes `"""` inside native CLI arguments. | Pipe Python scripts via **stdin**: `@' ... '@ \| kubectl exec -i deployment/<svc> -- python -`. |
+| **9** | **`evaluate`, `grafana`, `alertmanager` stuck `Pending` (`3 Too many pods`)** | **`t3.small` allows only `11` pods/node** (`3 × 11 = 33` max), including DaemonSets! | Run `--set alertmanager.enabled=false --set prometheus-pushgateway.enabled=false`, lower `orchestrator-hpa` `minReplicas` to `1`, and scale demo deployments to `1` (or enable VPC CNI Prefix Delegation for 110 pods/node on new nodes). |
+| **10** | **Grafana NLB stayed empty (`OperationNotPermitted`)** | AWS account blocked creating a **2nd** Load Balancer (ALB already used by `gateway-ingress`). | Patch/install Grafana as **`ClusterIP`** and use `kubectl port-forward -n monitoring svc/grafana 3001:80`. |
+| **11** | **Grafana `port-forward 3000:80` failed / browser refused `localhost:3000`** | Local port `3000` was already occupied on Windows, so we forwarded **`3001`**, then opened `3000`. | Forward `3001:80` and open **`http://localhost:3001`** (matching ports!). |
+| **12** | **Grafana Dashboards page was empty** | Fresh Grafana has no pre-loaded dashboards or data sources. | Add Prometheus (`http://prometheus-server.monitoring.svc.cluster.local`), then **Dashboards → New ▾ → Import** [monitoring/grafana-dashboard.json](./monitoring/grafana-dashboard.json). |
+| **13** | **`evaluate` crashed: `pyarrow requires NumPy 2.0 or newer, found 1.26.4`** | `ragas==0.1.21` pins `numpy 1.26.4`; unpinned `datasets` pulled newer `pyarrow`. | Fixed in [scripts/Dockerfile](./scripts/Dockerfile#L3) (`"datasets<3.0.0" "pyarrow<18.0.0"`). |
+| **14** | **`evaluate` hung 10m even after pod crashed** | Double `--for=condition=complete --for=condition=failed` in `kubectl wait` doesn't reliably OR across versions. | Fixed in [evaluate.yml](./.github/workflows/evaluate.yml#L57-L72) with a 5s polling loop on `.status.succeeded` / `.status.failed`. |
+| **15** | **Fixed `evaluate.yml` still ran old `kubectl wait`** | Clicked **Re-run jobs** on an old run (which replays the **old commit snapshot**), or viewed old cancelled run `#1`. | Always trigger a **new** run via **Actions → Evaluate → `Run workflow`** on `main` and open the latest run. |
+| **16** | **`evaluate` got `401 invalid_api_key` (`sk-live-...`) & printed `Mean Faithfulness: nan`** | `infra/k8s/evaluate-job.yaml` (with `OPENAI_BASE_URL`) was edited **locally** and **not pushed to `main`**, so GitHub sent `sk-live-...` to `api.openai.com`. In Python, `nan < 0.7` is `False`, so CI exited `0`! | Push `infra/k8s/configmap.yaml` and `infra/k8s/evaluate-job.yaml` to `main`, confirm `app-config` in EKS has `OPENAI_BASE_URL`, and run a fresh `Evaluate` workflow. |
+| **17** | **`learner` `patterns` table had fewer items than expected** | [services/learner/main.py](./services/learner/main.py#L29) filters strictly for lowercase `["warning", "error"]` (skips `"HIGH"` / `"info"`). | Expected behavior — merge a PR containing `warning`/`error` findings (verify via `patterns` query in Phase 18). |
+
+### General Troubleshooting Table
 
 | Symptom | Command to Diagnose | Common Cause & Fix |
 |---|---|---|
@@ -932,9 +1126,90 @@ kubectl exec deployment/webhook -- python -c "import asyncio, os; from sqlalchem
 | **Webhook returns `401` / `404`** | GitHub App $\rightarrow$ **Advanced $\rightarrow$ Recent Deliveries** | `404`: URL must end with `/webhook/github`. `401`: `GITHUB_WEBHOOK_SECRET` in Infisical doesn't match GitHub App settings (re-push secret + `kubectl rollout restart deployment gateway`). |
 | **No PR comments appear** | `kubectl logs -l app=orchestrator -f` & `reviewer` | Invalid/empty OpenAI credits, missing `Pull requests: Read & write` App permission, or broken `.pem` header/footer lines in `GITHUB_APP_PRIVATE_KEY`. |
 | **Langfuse `401` errors** | `kubectl logs -l app=orchestrator --tail=50` | Wrong `LANGFUSE_HOST` region (`us.cloud.langfuse.com` vs `cloud.langfuse.com`) or mismatched keys in Infisical. |
-| **GitHub Actions `AssumeRoleWithWebIdentity` fails** | Check AWS IAM Role trust policy | Ensure role name is `github-actions-ai-reviewer` and condition is `repo:Shivanshvyas1729/GitHub-PR-Code-Reviewer:*`. |
-| **`You must be logged in to the server`** | Re-run kubeconfig refresh | Set `$env:AWS_PROFILE = "git_reviewer"` and re-run `aws eks update-kubeconfig --name ai-code-reviewer --region us-east-1`. |
+| **GitHub Actions `AssumeRoleWithWebIdentity` fails** | Run CloudTrail check below (Step 1) | `sub` format mismatch (GitHub immutable `@<OWNER_ID>`/`@<REPO_ID>` format doesn't match `repo:<OWNER>/*`), wrong `AWS_ROLE_ARN` secret, or missing OIDC provider/thumbprint. See detailed steps right below this table. |
+| **`You must be logged in to the server`** | Re-run kubeconfig refresh | Set `$env:AWS_PROFILE = "github_code_reviewer"` and re-run `aws eks update-kubeconfig --name ai-code-reviewer --region us-east-1`. |
 | **`Error: VPC limit exceeded`** | AWS Console $\rightarrow$ VPC | Default limit is 5 VPCs per region — delete an unused VPC or request a quota increase. |
+
+### Fixing `Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity`
+
+Because `github-actions-ai-reviewer` is created manually (outside Terraform), `terraform apply` does **not** manage its trust policy. If all 5 `build-and-push` jobs fail with `sts:AssumeRoleWithWebIdentity`, diagnose and fix it in 3 steps:
+
+#### Step 1 — Check Your Active AWS Profile, Role & Exact `sub` Claim in CloudTrail
+```powershell
+aws configure list-profiles
+$env:AWS_PROFILE = "github_code_reviewer"
+
+# Check OIDC provider, trust policy, and attached policies
+aws sts get-caller-identity
+aws iam list-open-id-connect-providers
+aws iam get-role --role-name github-actions-ai-reviewer --query "Role.AssumeRolePolicyDocument"
+aws iam get-open-id-connect-provider --open-id-connect-provider-arn "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+aws iam list-attached-role-policies --role-name github-actions-ai-reviewer
+
+# Check the EXACT `sub` claim GitHub sent (CloudTrail redacts secrets/tokens)
+aws cloudtrail lookup-events `
+  --lookup-attributes AttributeKey=EventName,AttributeValue=AssumeRoleWithWebIdentity `
+  --max-results 1 `
+  --region us-east-1 `
+  --query "Events[0].CloudTrailEvent" `
+  --output text | ConvertFrom-Json | Select-Object errorCode, errorMessage, @{N='sub';E={$_.userIdentity.userName}} | Format-List
+```
+* **What to look for:** GitHub may send the **immutable numeric-ID format**:
+  ```text
+  repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:ref:refs/heads/main
+  ```
+  A trust policy containing only `repo:<OWNER>/*` or `repo:<OWNER>/<REPO>:*` **will NOT match** because `@<OWNER_ID>` sits right after the username before `/`.
+* **Also verify GitHub Secrets** (**Repo $\rightarrow$ Settings $\rightarrow$ Secrets and variables $\rightarrow$ Actions**):
+  * `AWS_ACCOUNT_ID` = your exact 12-digit `<AWS_ACCOUNT_ID>`
+  * `AWS_ROLE_ARN` = `arn:aws:iam::<AWS_ACCOUNT_ID>:role/github-actions-ai-reviewer` *(no spaces/quotes, `:role/` not `:user/`)*
+  * `EKS_CLUSTER_NAME` = `ai-code-reviewer`
+
+#### Step 2 — Update the IAM Role Trust Policy (One-Time Fix)
+Replace `<AWS_ACCOUNT_ID>`, `<OWNER_ID>`, and `<REPO_ID>` with the values from Step 1 and run:
+```powershell
+$policy = @'
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:Shivanshvyas1729@<OWNER_ID>/GitHub-PR-Code-Reviewer@<REPO_ID>:*",
+            "repo:Shivanshvyas1729/GitHub-PR-Code-Reviewer:*"
+          ]
+        }
+      }
+    }
+  ]
+}
+'@
+
+$policyPath = "$env:TEMP\trust-policy.json"
+[System.IO.File]::WriteAllText($policyPath, $policy, (New-Object System.Text.UTF8Encoding($false)))
+aws iam update-assume-role-policy --role-name github-actions-ai-reviewer --policy-document "file://$policyPath"
+Remove-Item $policyPath
+```
+* *(Optional if `ThumbprintList` is missing GitHub's standard root thumbprints:)*
+  ```powershell
+  aws iam update-open-id-connect-provider-thumbprint `
+    --open-id-connect-provider-arn "arn:aws:iam::<AWS_ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com" `
+    --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+  ```
+
+#### Step 3 — Re-run Failed Jobs (No New Commit Needed)
+Open each of the 5 failed runs in **GitHub $\rightarrow$ Actions** and click **Re-run failed jobs**.
+* `test` & `build-and-push` turn **Green** (images pushed to ECR).
+* `deploy` stays red until `infra/k8s/*.yaml` are applied to EKS — then click **Re-run failed jobs** again.
+* **Won't need to redo after `terraform destroy`:** IAM roles/OIDC providers live outside Terraform and cost **\$0/month**.
 
 ---
 
@@ -961,7 +1236,7 @@ kubectl exec deployment/webhook -- python -c "import asyncio, os; from sqlalchem
 
 ```powershell
 # Activate AWS profile
-$env:AWS_PROFILE = "git_reviewer"
+$env:AWS_PROFILE = "github_code_reviewer"
 
 # Refresh kubectl connection
 aws eks update-kubeconfig --name ai-code-reviewer --region us-east-1
@@ -988,31 +1263,56 @@ git push origin main
 
 ---
 
-## 28. Phase 20 — Teardown & Complete Cleanup (Correct Order)
+## 28. Phase 20 — Teardown & Complete Cleanup (Zero-Bill Order)
 
-**Always delete Kubernetes Ingress/LoadBalancers BEFORE running `terraform destroy`** — otherwise AWS blocks VPC deletion with `DependencyViolation` because the AWS Load Balancer Controller created ALBs/NLBs and `k8s-*` Security Groups outside Terraform state!
+**Always delete Kubernetes Ingress, PVCs, Helm releases, and manually added EKS addons BEFORE running `terraform destroy`** — otherwise AWS blocks VPC/IAM deletion with `DependencyViolation` and leaves paid **ALBs / EBS volumes** behind!
 
-### Step 20.1: Delete Kubernetes Ingress, Load Balancers & Monitoring Helm Releases
+### Step 20.1: Delete Everything Created Outside Terraform
 ```powershell
+$env:AWS_PROFILE = "github_code_reviewer"
+
+# 1. Delete Ingress (removes public ALB + Target Group + k8s-* SGs)
 kubectl delete ingress --all
+
+# 2. Delete Grafana & Prometheus + their gp2 EBS PVCs + monitoring namespace
 helm uninstall grafana -n monitoring
 helm uninstall prometheus -n monitoring
+kubectl delete pvc --all -n monitoring
+kubectl delete namespace monitoring --ignore-not-found
+
+# 3. Remove metrics-server & AWS Load Balancer Controller & app Services
+kubectl delete -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml --ignore-not-found
 helm uninstall aws-load-balancer-controller -n kube-system
 kubectl delete svc --all
+
+# 4. Remove manually added EBS CSI Driver addon & manually attached IAM policy
+#    (Prevents `terraform destroy` from hanging when deleting the node group IAM role!)
+$NG_NAME = aws eks list-nodegroups --cluster-name ai-code-reviewer --region us-east-1 --query "nodegroups[0]" --output text
+$ROLE_ARN = aws eks describe-nodegroup --cluster-name ai-code-reviewer --nodegroup-name $NG_NAME --region us-east-1 --query "nodegroup.nodeRole" --output text
+$ROLE_NAME = $ROLE_ARN.Split("/")[-1]
+aws eks delete-addon --cluster-name ai-code-reviewer --addon-name aws-ebs-csi-driver --region us-east-1
+aws iam detach-role-policy --role-name $ROLE_NAME --policy-arn arn:aws:iam::aws:policy/service-role/AmazonEBSCSIDriverPolicy
+
+# 5. Wait 90 seconds so AWS cleanly releases ALBs & EBS volumes
 Start-Sleep -Seconds 90
 ```
-* **Expected Output:** Resources deleted; 90-second wait lets AWS cleanly release ALBs/NLBs.
+* **Expected Output:** Resources deleted; 90-second wait lets AWS finish releasing ALBs and EBS volumes.
 
-### Step 20.2: Remove Any Leftover `k8s-*` Security Groups or Load Balancers
+### Step 20.2: Empty S3 Bucket & Remove Any Leftover Manual AWS Resources
 ```powershell
-aws elbv2 describe-load-balancers --query "LoadBalancers[*].LoadBalancerArn" --output text
-aws ec2 describe-volumes --filters "Name=status,Values=available" --query "Volumes[*].VolumeId" --output text
-aws logs describe-log-groups --log-group-name-prefix "/aws/eks" --query "logGroups[*].logGroupName" --output text
+# S3 bucket doesn't set force_destroy in main.tf — empty it if anything is inside
+$AWS_ACCOUNT_ID = aws sts get-caller-identity --query Account --output text
+aws s3 rm "s3://ai-code-reviewer-reports-$AWS_ACCOUNT_ID" --recursive
+
+# Check for leftovers (anything printed costs money!)
+aws elbv2 describe-load-balancers --region us-east-1 --query "LoadBalancers[*].LoadBalancerArn" --output text
+aws ec2 describe-volumes --region us-east-1 --filters "Name=status,Values=available" --query "Volumes[*].[VolumeId,Size,State]" --output table
+aws logs describe-log-groups --region us-east-1 --log-group-name-prefix "/aws/eks" --query "logGroups[*].logGroupName" --output text
 ```
 * Delete any returned leftover ARN / Volume ID / Log Group:
-  * `aws elbv2 delete-load-balancer --load-balancer-arn <ARN>`
-  * `aws ec2 delete-volume --volume-id <VOLUME_ID>`
-  * `aws logs delete-log-group --log-group-name <LOG_GROUP>`
+  * `aws elbv2 delete-load-balancer --region us-east-1 --load-balancer-arn <ARN>`
+  * `aws ec2 delete-volume --region us-east-1 --volume-id <VOLUME_ID>`
+  * `aws logs delete-log-group --region us-east-1 --log-group-name <LOG_GROUP>`
 * If `terraform destroy` later reports a leftover `k8s-*` Security Group blocking the VPC:
   ```powershell
   aws ec2 describe-security-groups --filters "Name=vpc-id,Values=<YOUR_VPC_ID>" --query "SecurityGroups[*].[GroupId,GroupName]" --output table
@@ -1024,14 +1324,29 @@ aws logs describe-log-groups --log-group-name-prefix "/aws/eks" --query "logGrou
 ```powershell
 cd infra/terraform
 terraform destroy -var="cluster_name=ai-code-reviewer" -var="db_password=YourStrongPassword123!" -var="environment=production"
+cd ../..
 ```
 * **Replace:** Use your exact `<YOUR_DB_PASSWORD>` from Phase 8.2; type `yes` when prompted.
 * **Note:** All 6 ECR repos set `force_delete = true` and RDS sets `skip_final_snapshot = true`, so teardown finishes cleanly without manual ECR/snapshot errors.
-* **Expected Output:** `Destroy complete! Resources: <N> destroyed.`
+* **Expected Output:** `Destroy complete! Resources: 66 destroyed.`
 
-### Step 20.4: Final Zero-Cost Sanity Check
+### Step 20.4: Final Zero-Bill Audit (ALL 10 Must Print Completely Empty!)
 ```powershell
-aws ec2 describe-instances --filters "Name=instance-state-name,Values=running" --query "Reservations[].Instances[].InstanceId" --output text
-aws elbv2 describe-load-balancers --query "LoadBalancers[].LoadBalancerArn" --output text
+aws eks list-clusters --region us-east-1 --query "clusters" --output text
+aws ec2 describe-instances --region us-east-1 --filters "Name=instance-state-name,Values=running,pending,stopping,stopped" --query "Reservations[].Instances[].InstanceId" --output text
+aws elbv2 describe-load-balancers --region us-east-1 --query "LoadBalancers[].LoadBalancerArn" --output text
+aws ec2 describe-volumes --region us-east-1 --query "Volumes[].VolumeId" --output text
+aws ec2 describe-addresses --region us-east-1 --query "Addresses[].AllocationId" --output text
+aws ec2 describe-nat-gateways --region us-east-1 --query "NatGateways[].NatGatewayId" --output text
+aws rds describe-db-instances --region us-east-1 --query "DBInstances[].DBInstanceIdentifier" --output text
+aws elasticache describe-cache-clusters --region us-east-1 --query "CacheClusters[].CacheClusterId" --output text
+aws ecr describe-repositories --region us-east-1 --query "repositories[].repositoryName" --output text
+aws logs describe-log-groups --region us-east-1 --log-group-name-prefix "/aws/eks" --query "logGroups[].logGroupName" --output text
 ```
-* **Expected Output:** Both print **nothing** (completely empty), confirming zero running EC2 nodes or load balancers remain.
+* **Expected Output:** Every single command prints **nothing** (empty output).
+
+### Step 20.5: Non-AWS Wrap-Up (Stop Cron Runs & Surprise Spend)
+1. **GitHub Actions:** **Actions → Evaluate → `...` → Disable workflow** (stops the Monday `09:00 UTC` cron from failing/burning API credits while EKS is down).
+2. **GitHub App:** Uncheck **Webhook → Active** (optional, avoids failed delivery attempts).
+3. **LLM Provider:** Turn **OFF** auto-recharge / set a hard spend cap (e.g., `\$5`), and glance at **AWS Console → Billing & Cost Management → Bills** ~24h later to verify no hourly charges remain.
+4. **Local `.env`:** Delete with `Remove-Item .env` if you don't want secrets sitting on disk.

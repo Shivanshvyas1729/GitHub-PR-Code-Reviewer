@@ -21,4 +21,14 @@ spec:
                 secretKeyRef:
                   name: app-secrets
                   key: OPENAI_API_KEY
+            - name: OPENAI_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: app-config
+                  key: OPENAI_BASE_URL
+            - name: OPENAI_API_BASE
+              valueFrom:
+                configMapKeyRef:
+                  name: app-config
+                  key: OPENAI_BASE_URL
 

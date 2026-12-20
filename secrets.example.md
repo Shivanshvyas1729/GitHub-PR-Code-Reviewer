@@ -6,7 +6,7 @@
 
 ---
 
-## 1. AWS CLI Credentials (`aws configure --profile git_reviewer`)
+## 1. AWS CLI Credentials (`aws configure --profile github_code_reviewer`)
 *Where it goes:* Local machine only (`%USERPROFILE%\.aws\credentials`) — **NOT** in GitHub Secrets, **NOT** in Infisical, **NOT** in EKS.
 
 ```ini

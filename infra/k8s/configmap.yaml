@@ -4,6 +4,7 @@ metadata:
   name: app-config
 data:
   LANGFUSE_HOST: "https://us.cloud.langfuse.com"
+  OPENAI_BASE_URL: "https://aicredits.in/v1"
   # REDIS_URL is managed in Infisical -> synced into Secret `app-secrets`
   WEBHOOK_SERVICE_URL: "http://webhook:8001"
   ORCHESTRATOR_SERVICE_URL: "http://orchestrator:8002"
